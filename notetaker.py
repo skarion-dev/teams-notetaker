@@ -13,6 +13,7 @@ With an app in your Microsoft 365, it also joins the meetings anyone there start
 """
 import array
 import base64
+import contextlib
 import hmac
 import html
 import http.client
@@ -20,6 +21,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 import threading
@@ -408,6 +410,8 @@ def spoken(meeting_id):
     if final is not None:
         return [{"absolute_start_time": x["time"], "speaker": x["speaker"], "text": x["text"]} for x in final]
     status, data = vexa("GET", f"/transcripts/by-id/{meeting_id}")
+    if status == 404:  # what Vexa says once a meeting's text has been deleted
+        return []
     if status != 200:
         return None
     segments = sorted(data.get("segments", []), key=lambda s: s.get("start") or 0)
@@ -421,6 +425,26 @@ def saved_lines(meeting_id):
         return None
     return [{"time": s.get("absolute_start_time"), "speaker": s.get("speaker") or "Speaker", "text": s["text"].strip()}
             for s in segments]
+
+
+def delete_transcript(meeting_id):
+    """Remove every copy of one finished meeting's words. Returns (status, answer) for the panel."""
+    status, data = vexa("DELETE", f"/meetings/{meeting_id}")
+    if status == 409:
+        return 409, {"detail": "That meeting is still going on. Delete it once it has ended."}
+    if status >= 300:
+        return status, {"detail": str(data.get("detail") or f"Vexa answered {status}")}
+    if CFG["data_dir"]:
+        audio = os.path.join(CFG["data_dir"], "audio", meeting_id)
+        try:
+            if os.path.isdir(audio):
+                shutil.rmtree(audio)
+            for path in (final_path(meeting_id), final_path(meeting_id) + ".tmp"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+        except OSError:
+            return 500, {"detail": "Only part of it could be deleted. Press Delete again."}
+    return 200, {"ok": True}
 
 
 def all_meetings():
@@ -777,7 +801,7 @@ class Panel(Base):
 
     def transcript(self, meeting_id, download, query):
         lines = saved_lines(meeting_id)
-        if lines is None:
+        if not lines:
             return self.reply(404, {"detail": "No transcript for that meeting."})
         if not download:
             return self.reply(200, {"lines": lines})
@@ -806,6 +830,9 @@ class Panel(Base):
             return self.calendar(raw)
         if self.path in ("/api/microsoft/connect", "/api/microsoft/disconnect"):
             return self.microsoft(raw)
+        gone = re.fullmatch(r"/api/meetings/(\d+)/delete", self.path)
+        if gone:
+            return self.reply(*delete_transcript(gone[1]))
         try:
             current = active_meeting()
         except RuntimeError as e:
@@ -849,6 +876,7 @@ PAGE = """<!doctype html>
   border-top:1px solid color-mix(in srgb,CanvasText 20%,transparent)}
  #past details{flex:1 1 16rem}
  #past small{flex-basis:100%}
+ #past button{margin:0;padding:.1rem .6rem}
  summary{cursor:pointer}
  label{display:block;margin-top:.6rem}
 </style>
@@ -909,6 +937,7 @@ PAGE = """<!doctype html>
 </details>
 <h2>Saved transcripts</h2>
 <p id="past-note">Loading&hellip;</p>
+<p id="past-msg" role="alert"></p>
 <ul id="past"></ul>
 <script>
 const $ = id => document.getElementById(id);
@@ -944,6 +973,15 @@ async function showLines(box, id) {
   const r = await fetch('/api/meetings/' + id);
   if (r.ok) box.replaceChildren(...(await r.json()).lines.map(line));
 }
+async function drop(m, when, button) {
+  const sent = m.cortex === 'sent' ? ' The copy sent to Cortex stays there.' : '';
+  if (!confirm(`Delete the transcript of ${when}? This cannot be undone.${sent}`)) return;
+  button.disabled = true;
+  const r = await fetch(`/api/meetings/${m.id}/delete`, {method:'POST', headers:{'X-Panel':'1'}});
+  $('past-msg').textContent = r.ok ? '' : String((await r.json()).detail || r.status);
+  button.disabled = false;
+  loadSaved();
+}
 let listed = null;
 async function loadSaved() {
   const r = await fetch('/api/meetings');
@@ -956,7 +994,7 @@ async function loadSaved() {
   $('past').replaceChildren(...meetings.map(m => {
     const item = document.createElement('li'), box = document.createElement('details'),
       title = document.createElement('summary'), text = document.createElement('div'),
-      save = document.createElement('a');
+      save = document.createElement('a'), remove = document.createElement('button');
     const when = new Date(m.start).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
     title.textContent = `${when} \u00b7 ${m.lines} ${m.lines === 1 ? 'line' : 'lines'}`
       + (m.pending ? ' \u00b7 checking for Bangla\u2026' : m.rewritten ? ' \u00b7 Bangla + English' : '');
@@ -966,8 +1004,11 @@ async function loadSaved() {
     save.href = `/api/meetings/${m.id}.txt?tz=${-new Date().getTimezoneOffset()}`;
     save.download = '';
     save.textContent = 'Download .txt';
+    remove.textContent = 'Delete';
+    remove.setAttribute('aria-label', `Delete the transcript of ${when}`);
+    remove.onclick = () => drop(m, when, remove);
     box.append(title, text);
-    item.append(box, save);
+    item.append(box, save, remove);
     if (m.cortex) {
       const note = document.createElement('small');
       note.textContent = m.cortex === 'sent' ? 'Sent to Cortex' : 'Refused by Cortex';

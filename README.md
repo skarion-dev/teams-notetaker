@@ -51,7 +51,7 @@ What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
 2. Paste the meeting link, press **Add to meeting**, and admit the bot in Teams if it waits in the lobby.
 3. **Pause** stops transcription and **Resume** starts it again. What is said while paused is not transcribed.
 4. Press **Leave meeting** when done. Each meeting's text stays under **Saved transcripts**, newest first: open one to
-   read it, or press **Download .txt**. When sending to Cortex is on, a meeting is also marked **Sent to Cortex** or
+   read it, press **Download .txt**, or press **Delete** to remove its text for good. When sending to Cortex is on, a meeting is also marked **Sent to Cortex** or
    **Refused by Cortex**.
 
 Tell the people in the meeting that it is being transcribed. Do not connect a calendar to Vexa: that is what would make

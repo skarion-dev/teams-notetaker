@@ -1,0 +1,3 @@
+faster-whisper>=1.2,<2
+# Optional diarization: install separately with matching PyTorch/CUDA wheels
+# pyannote.audio>=4,<5

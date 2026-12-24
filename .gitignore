@@ -6,3 +6,6 @@ __pycache__/
 *.jsonl
 logs/
 seccomp-userns.json
+cortex/data/
+.venv/
+.pytest_cache/

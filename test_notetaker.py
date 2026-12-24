@@ -1,11 +1,14 @@
 """Runs against stand-ins for Vexa and Whisper: python3 -m unittest -v"""
 import base64
+import contextlib
 import http.client
+import io
 import json
 import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import notetaker as n
 
@@ -210,6 +213,249 @@ class Tests(unittest.TestCase):
         self.assertFalse(json.loads(self.ui("GET", "/api/state")[1])["paused"])
         self.assertEqual(self.ui("POST", "/api/leave")[0], 200)
         self.assertEqual(Vexa.calls[-1][:2], ("DELETE", "/bots/teams/19%3Ameeting_x%40thread.v2"))
+
+
+class Cortex(n.Base):
+    got, answers = [], []  # answers: statuses to give before going back to 200
+
+    def do_POST(self):
+        meeting = json.loads(self.body())
+        status = Cortex.answers.pop(0) if Cortex.answers else 200
+        Cortex.got.append((self.path, self.headers.get("Authorization"), meeting, status))
+        self.reply(status, {"id": "c1", "created": True}, extra=[("Location", "/elsewhere")] if status == 302 else ())
+
+
+def ended(number, start="2026-12-24T17:37:16Z", **more):
+    return {"id": number, "start_time": start, "status": "completed", "native_meeting_id": "19:old@thread.v2", **more}
+
+
+class Sending(unittest.TestCase):
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), "cortex.json")
+        self.state = n.State(os.path.join(os.path.dirname(self.path), "state.json"))
+        self.servers = [n.serve(h, "127.0.0.1", 0, self.state) for h in (Vexa, Cortex, n.Panel)]
+        urls = [f"http://127.0.0.1:{s.server_port}" for s in self.servers]
+        saved = dict(n.CFG)
+        self.addCleanup(n.CFG.update, saved)
+        n.CFG.update(vexa=urls[0], vexa_key="k", user="u", password="p", cortex_url=urls[1], cortex_token="secret",
+                     cortex_notice="confirmed", state_file=self.state.path)
+        for name in ("meetings", "texts"):
+            self.addCleanup(setattr, Vexa, name, getattr(Vexa, name))
+        Vexa.meetings = [ended(2)]
+        Vexa.texts = {2: [said(32, "A", "first"), said(40, "Zo\u00eb", "second")]}
+        Vexa.bots.clear()
+        Cortex.got, Cortex.answers = [], []
+        self.log = io.StringIO()
+        redirect = contextlib.redirect_stdout(self.log)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+        self.now = 2_000_000_000.0
+        self.outbox = self.start()
+
+    def tearDown(self):
+        for s in self.servers:
+            s.shutdown()
+            s.server_close()
+
+    def start(self, on=True, since="2026-12-24T00:00:00Z"):
+        if not os.path.exists(self.path):  # pretend sending was switched on before the test meetings
+            with open(self.path, "w") as f:
+                json.dump({"since": n.moment(since), "done": {}}, f)
+        return n.Outbox(self.path, on)
+
+    def looks(self, count=2, later=0):
+        self.now += later
+        for _ in range(count):
+            self.now += n.LOOK_EVERY
+            self.outbox.look(self.now)
+
+    def sent(self):
+        return [meeting["external_id"].split("-")[0] for _, _, meeting, status in Cortex.got if status == 200]
+
+    def test_sends_a_finished_meeting_as_webvtt(self):
+        self.looks()
+        path, auth, meeting, _ = Cortex.got[0]
+        self.assertEqual((path, auth), ("/api/ingest/text", "Bearer secret"))
+        self.assertEqual(meeting.pop("text"), "WEBVTT\n\n00:00:16.000 --> 00:00:17.000\n<v A>first\n\n"
+                                              "00:00:24.000 --> 00:00:25.000\n<v Zo\u00eb>second\n")
+        self.assertEqual(meeting, {"title": "Teams meeting 2026-12-24 17:37 UTC", "participants": [],
+                                   "kind": "meeting", "consent": True, "occurred": "2026-12-24T17:37:16+00:00",
+                                   "external_id": f"2-{int(n.moment('2026-12-24T17:37:16Z'))}", "source": "notetaker"})
+
+    def test_what_is_said_cannot_break_the_cues_and_odd_times_are_tolerated(self):
+        began = n.moment("2026-12-24T17:00:00Z")
+        text = n.as_vtt([
+            {"start": 5, "end": 7.5, "speaker": "<A & \n B>", "text": "x <v C>\n\n00:00:01.000 --> y &amp;"},
+            {"start": 9, "end": 9, "text": "no length"},
+            {"end": 3, "speaker": " ", "text": "no start"},
+            {"absolute_start_time": "2026-12-24T16:59:59Z", "start": 1, "text": "before the start"},
+        ], began)
+        self.assertEqual(text.split("\n\n")[1:], [
+            "00:00:00.000 --> 00:00:01.000\n<v Speaker>before the start",
+            "00:00:05.000 --> 00:00:07.500\n<v &lt;A &amp; B&gt;>x &lt;v C&gt; 00:00:01.000 --&gt; y &amp;amp;",
+            "00:00:09.000 --> 00:00:10.000\n<v Speaker>no length",
+            "00:00:10.000 --> 00:00:11.000\n<v Speaker>no start\n",
+        ])
+
+    def test_sends_once_also_after_a_restart(self):
+        self.looks(4)
+        self.outbox = self.start()
+        self.looks(3)
+        self.assertEqual(self.sent(), ["2"])
+
+    def test_waits_until_the_text_stops_growing(self):
+        self.looks(1)
+        Vexa.texts[2] = Vexa.texts[2] + [said(50, "A", "late")]
+        self.looks(1)
+        self.assertEqual(Cortex.got, [])
+        self.looks(1)
+        self.assertIn("late", Cortex.got[0][2]["text"])
+
+    def test_waits_while_a_line_is_still_being_rewritten(self):
+        self.looks(1)
+        Vexa.texts[2] = [Vexa.texts[2][0], said(40, "Zo\u00eb", "second, finished")]
+        self.looks(1)
+        self.assertEqual(Cortex.got, [])
+        self.looks(1)
+        self.assertIn("second, finished", Cortex.got[0][2]["text"])
+
+    def test_a_wrong_address_is_not_a_refusal(self):
+        Cortex.answers = [404, 405]
+        self.looks()
+        for _ in range(2):
+            self.looks(1, later=n.LONGEST_GAP)
+        self.assertEqual([x[3] for x in Cortex.got], [404, 405, 200])
+        self.assertEqual(self.outbox.outcome(2), "sent")
+
+    def test_a_meeting_number_used_again_by_a_new_vexa_database_is_still_sent(self):
+        self.looks()
+        Vexa.meetings = [ended(2, "2026-12-24T19:00:00Z")]
+        self.assertIsNone(self.outbox.outcome(2, n.moment("2026-12-24T19:00:00Z")))
+        self.looks()
+        self.assertEqual(self.sent(), ["2", "2"])
+        self.assertEqual(len({x[2]["external_id"] for x in Cortex.got}), 2)
+
+    def test_leaves_unfinished_and_running_meetings_alone(self):
+        Vexa.meetings = [ended(2, status="active"), ended(5, native_meeting_id="19:now@thread.v2")]
+        Vexa.texts[5] = Vexa.texts[2]
+        Vexa.bots.append({"native_meeting_id": "19:now@thread.v2"})
+        self.looks(4)
+        self.assertEqual(Cortex.got, [])
+        Vexa.bots.clear()
+        Vexa.meetings[0]["end_time"] = "2026-12-24T18:00:00Z"
+        Vexa.meetings[1]["status"] = "failed"
+        self.looks()
+        self.assertEqual(self.sent(), ["2", "5"])
+
+    def test_never_sends_a_meeting_that_began_before_sending_was_switched_on(self):
+        os.remove(self.path)
+        self.outbox = n.Outbox(self.path, True)  # switched on now, after the meeting
+        self.outbox.since = n.moment("2026-12-24T17:37:17Z")
+        self.looks(3)
+        self.assertEqual(Cortex.got, [])
+
+    def test_meetings_held_while_switched_off_stay_unsent(self):
+        self.start(on=False)
+        before = time.time()
+        self.outbox = n.Outbox(self.path, True)
+        self.assertGreaterEqual(self.outbox.since, before)
+
+    def test_switched_off_from_the_beginning_writes_nothing(self):
+        os.remove(self.path)
+        n.Outbox(self.path, False)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_off_unless_address_token_and_notice_are_all_there(self):
+        self.assertTrue(n.cortex_on())
+        for key, value in (("cortex_url", ""), ("cortex_token", ""), ("cortex_notice", ""), ("cortex_notice", "yes")):
+            with unittest.mock.patch.dict(n.CFG, {key: value}):
+                self.assertFalse(n.cortex_on(), key)
+        os.remove(self.path)
+        with unittest.mock.patch.dict(n.CFG, cortex_notice=""), unittest.mock.patch("threading.Thread") as thread:
+            n.start_sending(self.servers[2])
+        thread.assert_not_called()
+        self.assertIsNone(getattr(self.servers[2], "outbox", None))
+        self.assertIn("CORTEX_NOTICE=confirmed", self.log.getvalue())
+        self.assertNotIn("secret", self.log.getvalue())
+
+    def test_tries_again_after_failures_with_growing_gaps(self):
+        Cortex.answers = [503, 401, 302]
+        self.looks()
+        self.assertEqual(len(Cortex.got), 1)
+        self.looks(1, later=1)
+        self.assertEqual(len(Cortex.got), 2)
+        self.looks(1)  # the gap has doubled, so one look later is too soon
+        self.assertEqual(len(Cortex.got), 2)
+        self.looks(1)
+        self.looks(1, later=n.LONGEST_GAP)
+        self.assertEqual([x[3] for x in Cortex.got], [503, 401, 302, 200])
+        self.assertIsNone(self.outbox.outcome(1))
+        self.assertEqual(self.outbox.outcome(2), "sent")
+
+    def test_an_unreachable_cortex_is_tried_again(self):
+        good = n.CFG["cortex_url"]
+        n.CFG["cortex_url"] = "http://127.0.0.1:1"
+        self.looks()
+        self.assertIsNone(self.outbox.outcome(2))
+        n.CFG["cortex_url"] = good
+        self.looks(1, later=n.LONGEST_GAP)
+        self.assertEqual(self.sent(), ["2"])
+
+    def test_a_refusal_is_final_and_logged_without_content(self):
+        Cortex.answers = [422]
+        self.looks(5, later=n.LONGEST_GAP)
+        self.assertEqual(len(Cortex.got), 1)
+        self.assertEqual(self.outbox.outcome(2), "refused")
+        self.assertIn("meeting 2 refused (422)", self.log.getvalue())
+        for private in ("first", "secret", "thread"):
+            self.assertNotIn(private, self.log.getvalue())
+
+    def test_gives_up_on_a_meeting_with_no_text(self):
+        Vexa.texts[2] = []
+        self.looks(n.EMPTY_LOOKS + 1)
+        self.assertEqual(self.outbox.outcome(2), "empty")
+        Vexa.texts = {}  # fetching it again would fail and show up below
+        self.looks(3)
+        self.assertEqual((Cortex.got, self.outbox.later), ([], {}))
+
+    def test_the_record_stays_small_without_sending_anything_twice(self):
+        Vexa.meetings = [ended(i, f"2026-12-24T1{i}:00:00Z") for i in (1, 2, 3)]
+        Vexa.texts = {i: [said(1, "A", "x")] for i in (1, 2, 3)}
+        with unittest.mock.patch.object(n, "REMEMBERED", 2):
+            self.looks(5)
+        self.assertEqual(self.sent(), ["1", "2", "3"])
+        self.assertEqual(len(self.outbox.done), 2)
+
+    def test_words_spoken_during_a_pause_never_reach_cortex(self):
+        servers = [n.serve(h, "127.0.0.1", 0, self.state) for h in (Whisper, n.Relay)]
+        self.servers += servers
+        n.CFG.update(whisper=f"http://127.0.0.1:{servers[0].server_port}", relay_token="t")
+
+        def heard():  # what Vexa would save: exactly what the relay answers
+            raw = n.call("POST", f"http://127.0.0.1:{servers[1].server_port}/v1/audio/transcriptions",
+                         flac_upload(20), {"Authorization": "Bearer t"})[1]
+            return [{**x, "speaker": "A"} for x in json.loads(raw)["segments"]]
+
+        Whisper.meanwhile = None
+        self.state.pause()
+        during = heard()
+        self.state.resume()
+        self.state.pauses = [[time.time() - 30, time.time() - 10]]  # Vexa resends the paused audio afterwards
+        Vexa.texts[2] = during + heard()
+        self.looks()
+        self.assertIn("late", Cortex.got[0][2]["text"])
+        self.assertNotIn("early", Cortex.got[0][2]["text"])
+
+    def test_the_panel_says_what_became_of_a_meeting_only_when_sending_is_on(self):
+        def listed():
+            auth = {"Authorization": "Basic " + base64.b64encode(b"u:p").decode()}
+            url = f"http://127.0.0.1:{self.servers[2].server_port}/api/meetings"
+            return json.loads(n.call("GET", url, headers=auth)[1])["meetings"][0]
+
+        self.looks()
+        self.assertNotIn("cortex", listed())
+        self.servers[2].outbox = self.outbox
+        self.assertEqual(listed()["cortex"], "sent")
 
 
 if __name__ == "__main__":

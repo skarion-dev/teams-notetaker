@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on the server by GitHub Actions: reads a tar of notetaker.py and deploy/ on stdin and puts it live.
+# Run on the server by GitHub Actions: reads a tar of notetaker.py, deploy/ and cortex/ on stdin and puts it live.
 # The key GitHub holds can run this and nothing else (see "Deploy from GitHub" in README.md).
 set -eu
 
@@ -25,7 +25,17 @@ print("busy" if json.load(urllib.request.urlopen(request, timeout=30))["meeting"
 
   cp -R "$new/deploy/." "$root/deploy/" # .env and everything else that is only on the server stays
   cp "$new/notetaker.py" "$root/notetaker.py"
-  sh setup.sh </dev/null
+  if [ -d "$new/cortex" ]; then
+    rm -rf "$root/cortex" # source only, replaced whole so that deleted files do not linger; its data is in a volume
+    cp -R "$new/cortex" "$root/cortex"
+  fi
+  cortex=ok rc=0
+  sh setup.sh </dev/null || rc=$?
+  case $rc in
+    0) ;;
+    75) cortex=failed ;; # only Cortex: finish the notetaker's rollout, then fail the run
+    *) exit "$rc" ;;
+  esac
   docker compose up -d --force-recreate notetaker # it reads notetaker.py only when it starts
 
   # The page must answer and ask for its password, and every service must stay up.
@@ -37,8 +47,21 @@ print("busy" if json.load(urllib.request.urlopen(request, timeout=30))["meeting"
   done
   [ "$code" = 401 ] || { echo "the page did not come up (answered $code)" >&2; docker compose logs --tail 20 notetaker; exit 1; }
   sleep 10
-  if docker compose ps -a --format '{{.Service}} {{.State}}' | grep -v ' running$'; then
+  down=$(docker compose ps -a --format '{{.Service}} {{.State}}' | grep -v ' running$') || down=
+  if printf '%s\n' "$down" | grep -v '^cortex-' | grep .; then
     echo "a service is not running" >&2
+    exit 1
+  fi
+  if docker compose config --services | grep -qx cortex-api; then
+    [ -z "$down" ] || { printf '%s\n' "$down"; cortex=failed; }
+    curl -sf -o /dev/null --retry 10 --retry-delay 3 --retry-all-errors http://127.0.0.1:18600/health || cortex=failed
+  elif [ -n "$down" ]; then
+    printf '%s\n' "$down"
+    cortex=failed # it is switched off, yet its containers are still there
+  fi
+  if [ "$cortex" = failed ]; then
+    echo "The notetaker is deployed, but Cortex FAILED." >&2
+    docker compose --profile cortex logs --tail 20 cortex-api cortex-worker || true
     exit 1
   fi
   echo "deployed"

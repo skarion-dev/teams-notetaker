@@ -1,0 +1,115 @@
+# Plan
+
+One repository, two parts:
+
+- **Notetaker** (`notetaker.py`, `deploy/`): a bot that joins a Teams meeting on request and saves its transcript. Live.
+- **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
+  A single-administrator pilot. Not live.
+
+A finished notetaker meeting can become a Cortex communication. Everything else in Cortex works from there.
+
+## Principles
+
+1. The live notetaker keeps working. Cortex is off unless switched on in the server's `.env`, and a problem in Cortex
+   on the server never stops a meeting from being transcribed or a deploy of the notetaker from finishing. A failing
+   test in CI does hold back a deploy.
+2. Raw transcripts are never altered. Corrections, translations and analysis are kept beside them.
+3. AI output is a proposal. A person confirms candidate links and commitments.
+4. This repository is public. No server details, credentials, or real people's data go in it.
+
+## Phase 1: one working system (built, not yet proven live)
+
+| Work | Done when |
+|---|---|
+| Cortex in this repository, tested by CI | Both test suites run on every pull request |
+| Notetaker sends finished meetings to Cortex | Speakers and times survive; retries never duplicate; paused speech is never sent; off by default |
+| Optional Cortex services in the deployment | Notetaker-only deploys are unchanged when it is off; memory-capped; bound to the server itself |
+| Recovery | A job interrupted by a crash is retried by itself, with a limit |
+| Large uploads | Streamed to disk, never held whole in memory |
+| Deletion and backup | One action removes a communication and what was derived from it; a backup can be restored |
+| Browser protection | Strict security headers; no way to run script from a transcript |
+
+Verified, on a development machine only:
+
+- The automated tests, on synthetic data, with stand-ins for Docker on the server, Vexa, Whisper, the language model
+  and Microsoft Graph.
+- The Cortex image was built (with a temporary change for that machine's network) and run with the deploy compose
+  file: health check, adding a text record, processing, backup, restore and turn-off.
+
+Not verified:
+
+- No build or run of the whole system: the bot, speech model and database were not started.
+- The CI workflow has not run with these changes.
+- No check against a live Vexa that finished meetings are found and sent correctly.
+- No real speech model or language model has been run in Cortex.
+- No live Microsoft Graph tenant.
+- Nothing on the server.
+
+The next step is the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.md).
+
+## Capabilities
+
+| Capability | Now | Needed before production |
+|---|---|---|
+| Joining Teams meetings | Notetaker bot joins on request, as a guest | Recording and consent approval |
+| Automatic recording of every call | Not built | See [TEAMS.md](../cortex/docs/TEAMS.md) |
+| Cortex web page and API | Built, one shared administrator token | Per-person sign-in, access rules, browser acceptance testing |
+| Audio transcription in Cortex | faster-whisper code path, not on the server | Real audio, model and capacity evaluation |
+| Bangla and Banglish meaning | Prompts and evidence checks for a local model | Bilingual evaluation on held-out recordings |
+| Speaker labels | Kept from transcripts; optional diarization | Real tests; never biometric identities |
+| Candidate links | Suggested, then confirmed or rejected by a person | CRM import, tuned match thresholds |
+| Corrections | Kept beside the raw text | Versioned evidence for commitments and decisions |
+| Commitments | Proposed; state can be changed | Date resolution, task integration, reminders |
+| Search and Ask | Word matching; optional local reranking | Stored multilingual embeddings and evaluation |
+| Teams transcripts and recordings by Graph | Polling code, tested with a stand-in | Tenant consent and live test |
+| Call coverage | Call metadata and manual dispositions | Live validation, reliable matching of calls to records |
+| Outlook business mail | Optional polling code | Mailbox scope and live test |
+| Gmail, Teams chat, calendar | Not built | Scoped connectors and explicit approval |
+| Desktop dictation | Local microphone window | Windows testing, signed installer |
+| Deletion and backup | Manual delete; manual backup and restore | Retention policy, scheduled and encrypted backups |
+
+## Phase 2: prove it on real calls (needs people)
+
+| Work | Needs | Gate |
+|---|---|---|
+| Multilingual speech model on the notetaker | A trial on the server; the present model understands English only | Acceptable accuracy and delay in test meetings |
+| Bangla and Banglish quality report | Authorised recordings and a bilingual reviewer, see [BANGLISH_QA.md](../cortex/docs/BANGLISH_QA.md) | A report with measured results and raw evidence |
+| Local language model for translation and commitments | A machine with the memory for it | Reviewed bilingual examples, no invented quotes |
+
+## Phase 3: more than one user
+
+| Work | Needs | Gate |
+|---|---|---|
+| Sign-in per person, and access per candidate or department | A choice of identity provider (Microsoft Entra is the natural one) | Negative-access tests across two account managers, management and a restricted case |
+| Retention periods, access audit | A policy decision | Deletion covers originals, derived data and backups as the policy says |
+| Postgres, a job queue and object storage | Only once one machine is not enough | A crash, retry and restore demonstration with no lost source |
+
+## Phase 4: wider coverage
+
+| Work | Needs | Gate |
+|---|---|---|
+| Microsoft Graph transcripts and call records | Tenant administrator consent, see [TEAMS.md](../cortex/docs/TEAMS.md) | Ten authorised test calls imported or explicitly categorised; repeated sync makes no duplicates |
+| Automatic recording of supported meetings | Microsoft eligibility and a sandbox | Stops without consent; unsupported cases documented |
+| CRM, verified candidate folders | Approved scope | A meeting about two candidates gives no duplicate source and no wrong folder |
+| Mail, calendar, chat | Approved scope for each | Only approved content, without duplicates |
+| Follow-ups, SOP comparison, contradiction flags | The phase 2 results | Every item cites its source and is reviewed; nothing escalates by itself |
+
+Cortex must not hold real candidate data on a shared address until phase 3 sign-in exists.
+
+## Release checklist for real data
+
+- [ ] Recording notice and consent workflow approved
+- [ ] Microsoft platform capability and licensing confirmed for anything beyond the guest bot
+- [ ] Bangla and Banglish quality report, and a capacity test of the chosen models
+- [ ] Per-person sign-in, least privilege, restricted areas, retention and deletion, access audit
+- [ ] Source preservation, recovery, retries and monitoring shown to work
+- [ ] Coverage rules, manual review queue, checks for false candidate links
+- [ ] Deployment, secret rotation, backup and rollback documented and tried
+
+## Design notes for later phases
+
+- Keep provider event, call occurrence, recording, transcript, segment, human correction, entity link, evidence, task and
+  audit event as separate things. One meeting can have several recordings, candidates, speakers and access rules.
+- Folder views of candidates are conveniences, never the permission boundary.
+- Automated steps return structured, reviewable results with their evidence. Identity suggestions include reasons and
+  alternatives and never verify themselves. Coverage reporting does not infer blame.

@@ -29,9 +29,31 @@ jobs:
           for f in deploy/*.js deploy/*.cjs; do node --check "$f"; done
           for f in deploy/*.sh; do sh -n "$f"; done
           docker compose -f deploy/compose.yaml config --quiet
+          docker compose -f deploy/compose.yaml --profile cortex config --quiet
+
+  cortex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cortex
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11" # what its image runs
+      - name: Install
+        run: pip install -r requirements-dev.txt ruff
+      - name: Lint and test
+        run: |
+          ruff check .
+          pytest
+      - name: Image builds
+        if: github.event_name == 'pull_request'
+        run: docker build .
 
   deploy:
-    needs: test
+    needs: [test, cortex]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -50,6 +72,6 @@ jobs:
           fi
           install -m 600 /dev/null key
           printf '%s\n' "$DEPLOY_SSH_KEY" > key
-          git archive HEAD notetaker.py deploy |
+          git archive HEAD notetaker.py deploy cortex |
             ssh -i key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/known_hosts \
               ubuntu@40.160.139.188 deploy

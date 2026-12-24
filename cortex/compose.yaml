@@ -1,0 +1,30 @@
+services:
+  api:
+    build: .
+    env_file: .env
+    environment:
+      CORTEX_DATA: /data
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: ["cortex-data:/data"]
+    restart: unless-stopped
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    env_file: .env
+    environment:
+      CORTEX_DATA: /data
+    volumes: ["cortex-data:/data", "model-cache:/home/cortex/.cache"]
+    restart: unless-stopped
+  graph:
+    profiles: [graph]
+    build: .
+    command: ["python", "-m", "cortex.graph"]
+    env_file: .env
+    environment:
+      CORTEX_DATA: /data
+    volumes: ["cortex-data:/data"]
+    restart: unless-stopped
+volumes:
+  cortex-data:
+  model-cache:

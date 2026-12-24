@@ -13,11 +13,17 @@ import bilingual as b  # noqa: E402
 class Rewrite(unittest.TestCase):
     def rewrite(self, heard, segments=()):
         """heard: [(start, end, how likely Bangla, how likely English, text)]"""
-        self.loaded = []
+        self.loaded, self.said = [], []
 
         def transcriber(language):
             self.loaded.append(language)
-            return lambda i: f"{language}: {heard[i][4]}" if heard[i][4] else " . "
+
+            def say(pieces):
+                self.said.append(pieces)
+                words = " ".join(heard[i][4] for i in pieces if heard[i][4])
+                return f"{language}: {words}" if words else " . "
+
+            return say
 
         utterances = [(start, end, i) for i, (start, end, *_) in enumerate(heard)]
         return b.rewrite(utterances, lambda i: heard[i][2:4], transcriber, list(segments))
@@ -34,9 +40,20 @@ class Rewrite(unittest.TestCase):
                               (115, 116, 0.0, 0.9, "")],
                              [(100, 105, "Rian"), (106, 116, "Zoë")])
         self.assertEqual([(x["speaker"], x["text"]) for x in lines],
-                         [("Rian", "en: hello"), ("Zoë", "bn: আমার কাজ"), ("Zoë", "bn: মিটিং টেস্ট করা")])
+                         [("Rian", "en: hello"), ("Zoë", "bn: আমার কাজ মিটিং টেস্ট করা")])
         self.assertEqual(lines[0]["time"], "1970-01-01T00:01:40Z")
         self.assertEqual(self.loaded, ["bn", "en"])
+
+    def test_one_speakers_neighbouring_pieces_are_taken_together(self):
+        bangla = (0.9, 0.0)
+        lines = self.rewrite([(0, 4, *bangla, "a"), (5, 9, *bangla, "b"),  # together
+                              (20, 24, *bangla, "c"),                      # after a long pause
+                              (25, 40, *bangla, "d"), (41, 50, *bangla, "e"),  # too long for one go
+                              (51, 54, 0.0, 0.99, "f"),                    # another language
+                              (55, 58, *bangla, "g")],                     # another speaker
+                             [(0, 54, "A"), (55, 58, "B")])
+        self.assertEqual([x["text"] for x in lines], ["bn: a b", "bn: c d", "bn: e", "en: f", "bn: g"])
+        self.assertEqual(self.said[0], [0, 1])
 
     def test_speaker_is_whoever_spoke_then_or_just_beside(self):
         names = [(0, 4, "A"), (4, 20, "B")]

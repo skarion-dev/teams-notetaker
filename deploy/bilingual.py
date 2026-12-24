@@ -25,6 +25,7 @@ MODELS = os.environ.get("MODELS_DIR", "/models")
 THREADS = int(os.environ.get("OMP_NUM_THREADS", "2"))
 QUIET = 120  # seconds without new audio before a meeting counts as over
 ENGLISH_SURE = 0.8  # the English model makes nonsense of Bangla, so it gets only what is clearly English
+LONGEST, GAP = 28, 3  # seconds: what a model takes in one go, and the pause that ends a turn
 TRIES, KEEP = 3, 24 * 3600  # audio is deleted after this many failures, or this long, whatever happens
 
 
@@ -76,27 +77,45 @@ def speaker_at(start, end, segments):
     return near[2] if near and max(near[0] - end, start - near[1]) <= 15 else "Speaker"
 
 
+def turns(scored, segments):
+    """Neighbouring pieces in one language from one speaker, put together.
+
+    A model takes as long over two seconds as over thirty, so this is what keeps a long meeting from taking hours.
+    """
+    found = []  # [start, end, language, speaker, [audio]]
+    for (start, end, audio), _, en in scored:
+        language, speaker = "en" if en >= ENGLISH_SURE else "bn", speaker_at(start, end, segments)
+        last = found[-1] if found else None
+        if last and last[2:4] == [language, speaker] and start - last[1] <= GAP and end - last[0] <= LONGEST:
+            last[1] = end
+            last[4].append(audio)
+        else:
+            found.append([start, end, language, speaker, [audio]])
+    return found
+
+
 def rewrite(utterances, detect, transcriber, segments):
     """The meeting's lines as [{time, speaker, text}], or None if nobody spoke Bangla.
 
     utterances is [(start, end, audio)]; detect(audio) gives how likely (Bangla, English) is;
-    transcriber("bn" or "en") loads that model and gives a function from audio to text.
+    transcriber("bn" or "en") loads that model and gives a function from [audio] to text.
     """
     scored = [(u, *detect(u[2])) for u in utterances]
     if not any(bn >= 0.1 and bn > en and end - start >= 1.5 for (start, end, _), bn, en in scored):
         return None
-    texts = [""] * len(scored)
+    spoken = turns(scored, segments)
+    texts = [""] * len(spoken)
     for language in ("bn", "en"):
-        wanted = [i for i, (_, _, en) in enumerate(scored) if ("en" if en >= ENGLISH_SURE else "bn") == language]
+        wanted = [i for i, turn in enumerate(spoken) if turn[2] == language]
         if wanted:
             say = transcriber(language)
             for i in wanted:
-                texts[i] = say(scored[i][0][2])
+                texts[i] = say(spoken[i][4])
             del say
             gc.collect()  # one big model at a time
     return [{"time": datetime.fromtimestamp(start, timezone.utc).isoformat().replace("+00:00", "Z"),
-             "speaker": speaker_at(start, end, segments), "text": text}
-            for ((start, end, _), _, _), text in zip(scored, texts) if re.search(r"\w", text)]
+             "speaker": speaker, "text": text}
+            for (start, _, _, speaker, _), text in zip(spoken, texts) if re.search(r"\w", text)]
 
 
 def utterances(folder):
@@ -139,9 +158,13 @@ def transcriber(language):
         model = load(os.environ.get("WHISPER_MODEL", "Systran/faster-whisper-small.en"))
         options = {"hotwords": os.environ.get("NAMES") or None}
 
-    def say(audio):
+    def say(pieces):
+        import numpy
+
         while busy():  # a new meeting has started: its live transcript needs the processor
             time.sleep(30)
+        breath = numpy.zeros(4800, numpy.float32)  # 0.3 s, so words from two pieces do not run together
+        audio = numpy.concatenate([x for piece in pieces for x in (piece, breath)])
         segments, _ = model.transcribe(audio, language=language, beam_size=5,
                                        condition_on_previous_text=False, **options)
         return " ".join(s.text.strip() for s in segments

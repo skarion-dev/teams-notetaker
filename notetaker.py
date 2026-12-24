@@ -295,7 +295,8 @@ def to_cortex(meeting_id, began, segments):
     when = datetime.fromtimestamp(began, timezone.utc)
     meeting = {"title": f"Teams meeting {when:%Y-%m-%d %H:%M} UTC", "text": as_vtt(segments, began),
                "participants": [], "kind": "meeting", "consent": True, "occurred": when.isoformat(),
-               "external_id": meeting_id, "source": "notetaker"}
+               # Vexa numbers meetings from 1 again if its database is made anew, so the start time is part of the id.
+               "external_id": f"{meeting_id}-{int(began)}", "source": "notetaker"}
     headers = {"Authorization": f"Bearer {CFG['cortex_token']}", "Content-Type": "application/json"}
     return call("POST", CFG["cortex_url"] + "/api/ingest/text", json.dumps(meeting).encode(), headers,
                 timeout=30, opener=urllib.request.build_opener(NoRedirect).open)[0]
@@ -310,7 +311,7 @@ class Outbox:
 
     def __init__(self, path, on):
         self.path, self.since, self.done = path, None, {}  # done: id -> [began, "sent", "refused" or "empty"]
-        self.seen, self.later = {}, {}  # id -> (lines, unchanged looks) and id -> (not before, gap)
+        self.seen, self.later = {}, {}  # id -> (text, unchanged looks) and id -> (not before, gap)
         try:
             with open(path) as f:
                 saved = json.load(f)
@@ -326,8 +327,10 @@ class Outbox:
             json.dump({"since": self.since, "done": self.done}, f)
         os.replace(self.path + ".tmp", self.path)
 
-    def outcome(self, meeting_id):
-        return self.done.get(str(meeting_id), [None, None])[1]
+    def outcome(self, meeting_id, began=None):
+        """What became of a meeting, or None. With began, only if it is the meeting that started then."""
+        started, outcome = self.done.get(str(meeting_id), [None, None])
+        return outcome if began is None or began == started else None
 
     def _finish(self, key, began, outcome):
         self.done[key] = [began, outcome]
@@ -348,7 +351,7 @@ class Outbox:
         meetings, current = all_meetings(), active_meeting()
         for m in meetings:
             key, began = str(m["id"]), moment(m.get("start_time"))
-            if key in self.done or began is None or began <= self.since:
+            if began is None or began <= self.since or self.outcome(key, began):
                 continue
             if current and m.get("native_meeting_id") == current:
                 self.seen.pop(key, None)
@@ -367,9 +370,10 @@ class Outbox:
         segments = spoken(key)
         if segments is None:
             return self._retry(key, now)
-        lines, looks = self.seen.get(key, (None, 0))
-        looks = looks + 1 if lines == len(segments) else 0
-        self.seen[key] = (len(segments), looks)
+        text = [(s.get("speaker"), s["text"]) for s in segments]
+        before, looks = self.seen.get(key, (None, 0))
+        looks = looks + 1 if before == text else 0
+        self.seen[key] = (text, looks)
         if not segments:
             if looks >= EMPTY_LOOKS:
                 self._finish(key, began, "empty")
@@ -378,7 +382,8 @@ class Outbox:
             if 200 <= status < 300:
                 self._finish(key, began, "sent")
                 print(f"cortex: meeting {key} sent", flush=True)
-            elif 400 <= status < 500 and status not in (401, 403, 408, 429):
+            # A wrong token or address is for the operator to put right, so it does not count as a refusal.
+            elif 400 <= status < 500 and status not in (401, 403, 404, 405, 408, 429):
                 self._finish(key, began, "refused")
                 print(f"cortex: meeting {key} refused ({status})", flush=True)
             else:
@@ -461,8 +466,9 @@ class Panel(Base):
                 return self.reply(502, {"detail": str(e)})
             outbox = getattr(self.server, "outbox", None)  # only there when sending is on
             for m in meetings if outbox else []:
-                if outbox.outcome(m["id"]) in ("sent", "refused"):
-                    m["cortex"] = outbox.outcome(m["id"])
+                outcome = outbox.outcome(m["id"], moment(m["start"]))
+                if outcome in ("sent", "refused"):
+                    m["cortex"] = outcome
             return self.reply(200, {"meetings": meetings})
         one = re.fullmatch(r"/api/meetings/(\d+)(\.txt)?", url.path)
         if one:

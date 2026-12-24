@@ -80,9 +80,26 @@ def db():
         c.close()
 
 
+def use_wal():
+    """Switch the database to write-ahead logging.
+
+    The API and the worker do this at the same moment on a new server, and SQLite answers "locked" without waiting.
+    """
+    give_up = time.monotonic() + 30
+    while True:
+        try:
+            with db() as c:
+                c.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError:
+            if time.monotonic() > give_up:
+                raise
+            time.sleep(0.05)
+
+
 def init():
+    use_wal()
     with db() as c:
-        c.execute("PRAGMA journal_mode=WAL")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS candidates(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT,aliases TEXT NOT NULL,owner TEXT);
         CREATE TABLE IF NOT EXISTS communications(id TEXT PRIMARY KEY,source TEXT NOT NULL,external_id TEXT NOT NULL,title TEXT NOT NULL,occurred TEXT NOT NULL,participants TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,consent TEXT NOT NULL,media TEXT,original TEXT,segments TEXT,analysis TEXT,classification TEXT,error TEXT,created TEXT NOT NULL,updated TEXT NOT NULL, UNIQUE(source,external_id));

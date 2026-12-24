@@ -270,7 +270,7 @@ class Sending(unittest.TestCase):
             self.outbox.look(self.now)
 
     def sent(self):
-        return [meeting["external_id"] for _, _, meeting, status in Cortex.got if status == 200]
+        return [meeting["external_id"].split("-")[0] for _, _, meeting, status in Cortex.got if status == 200]
 
     def test_sends_a_finished_meeting_as_webvtt(self):
         self.looks()
@@ -280,7 +280,7 @@ class Sending(unittest.TestCase):
                                               "00:00:24.000 --> 00:00:25.000\n<v Zo\u00eb>second\n")
         self.assertEqual(meeting, {"title": "Teams meeting 2026-12-24 17:37 UTC", "participants": [],
                                    "kind": "meeting", "consent": True, "occurred": "2026-12-24T17:37:16+00:00",
-                                   "external_id": "2", "source": "notetaker"})
+                                   "external_id": f"2-{int(n.moment('2026-12-24T17:37:16Z'))}", "source": "notetaker"})
 
     def test_what_is_said_cannot_break_the_cues_and_odd_times_are_tolerated(self):
         began = n.moment("2026-12-24T17:00:00Z")
@@ -310,6 +310,30 @@ class Sending(unittest.TestCase):
         self.assertEqual(Cortex.got, [])
         self.looks(1)
         self.assertIn("late", Cortex.got[0][2]["text"])
+
+    def test_waits_while_a_line_is_still_being_rewritten(self):
+        self.looks(1)
+        Vexa.texts[2] = [Vexa.texts[2][0], said(40, "Zo\u00eb", "second, finished")]
+        self.looks(1)
+        self.assertEqual(Cortex.got, [])
+        self.looks(1)
+        self.assertIn("second, finished", Cortex.got[0][2]["text"])
+
+    def test_a_wrong_address_is_not_a_refusal(self):
+        Cortex.answers = [404, 405]
+        self.looks()
+        for _ in range(2):
+            self.looks(1, later=n.LONGEST_GAP)
+        self.assertEqual([x[3] for x in Cortex.got], [404, 405, 200])
+        self.assertEqual(self.outbox.outcome(2), "sent")
+
+    def test_a_meeting_number_used_again_by_a_new_vexa_database_is_still_sent(self):
+        self.looks()
+        Vexa.meetings = [ended(2, "2026-12-24T19:00:00Z")]
+        self.assertIsNone(self.outbox.outcome(2, n.moment("2026-12-24T19:00:00Z")))
+        self.looks()
+        self.assertEqual(self.sent(), ["2", "2"])
+        self.assertEqual(len({x[2]["external_id"] for x in Cortex.got}), 2)
 
     def test_leaves_unfinished_and_running_meetings_alone(self):
         Vexa.meetings = [ended(2, status="active"), ended(5, native_meeting_id="19:now@thread.v2")]

@@ -1,10 +1,15 @@
+import os
 import sqlite3
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 from conftest import HEAD
 
 from cortex import intelligence, store, worker
 
+ROOT = Path(__file__).parent.parent
 VTT = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v A>Synthetic line</v>"
 
 
@@ -139,3 +144,23 @@ def test_old_database_is_upgraded(tmp_path, monkeypatch):
     assert {"lease_owner", "lease_expires"} <= set(job("old-1"))
     assert worker.process_one()
     assert store.get("old-1")["status"] == "ready"
+
+
+def test_services_starting_together_on_a_new_server_all_come_up(tmp_path):
+    code = (
+        "import sys, time; from cortex import store; time.sleep(max(0, float(sys.argv[1]) - time.time())); store.init()"
+    )
+    for attempt in range(12):
+        env = dict(os.environ, CORTEX_DATA=str(tmp_path / str(attempt)))
+        start = str(time.time() + 0.5)
+        services = [
+            subprocess.Popen([sys.executable, "-c", code, start], cwd=ROOT, env=env, stderr=subprocess.PIPE)
+            for _ in range(3)
+        ]
+        errors = [s.communicate(timeout=60)[1].decode() for s in services]
+        assert [s.returncode for s in services] == [0, 0, 0], errors
+
+
+def test_the_api_image_keeps_no_access_log():
+    command = (ROOT / "Dockerfile").read_text().rsplit("CMD ", 1)[1]
+    assert "--no-access-log" in command

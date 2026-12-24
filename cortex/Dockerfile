@@ -9,4 +9,5 @@ RUN useradd -m cortex && mkdir /data && chown cortex:cortex /data
 USER cortex
 ENV CORTEX_DATA=/data
 EXPOSE 8000
-CMD ["uvicorn","cortex.api:app","--host","0.0.0.0","--port","8000"]
+# No access log: request addresses carry search words, and a failed deploy prints the log in public CI.
+CMD ["uvicorn","cortex.api:app","--host","0.0.0.0","--port","8000","--no-access-log"]

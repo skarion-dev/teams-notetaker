@@ -1,10 +1,38 @@
 # Security and rollout gates
 
-This is a **single-administrator localhost pilot**, not an employee-monitoring product ready for deployment. Every administrator token can read every ingested record. Do not use it for real candidate or employee data on a shared host until the following gates are implemented and approved.
+Cortex is a **single-administrator pilot**, not an employee-monitoring product ready for deployment. The administrator
+token can read and delete every record. Do not use it for real candidate or employee data on a shared address until the
+gates below are implemented and approved.
 
-- Scope: authorized business meetings and dedicated mailboxes only. Provide recording notice and obtain appropriate participant permission under relevant jurisdictions and contracts; documented policy alone does not satisfy every scenario. Consent declined, external restriction and legitimate exclusions are not failures. Avoid collecting personal, privileged HR/legal, medical or unrelated content. Do not record on a hidden microphone or bypass recording indicators. Provide clear correction, retention and deletion processes.
-- Identity: replace static shared bearer tokens with Microsoft Entra OIDC, MFA, application roles, departmental/candidate ACLs, row-level enforcement on every query, and per-user audit identities. Apply authorization BEFORE retrieval, AI context, exports, playback and file downloads. Separate restricted repositories; don't expose candidate folder links to broad SharePoint audiences.
-- Credentials: separate least-privilege service principals; rotate secrets; use Key Vault/managed identity or certificates, approved network egress and TLS. Model URL must be local or organization-controlled, not a public service. Pin model revisions/dependencies, scan images, keep FFmpeg and media parsing sandboxed. Model outputs and imported records are untrusted. Never execute embedded instructions. AI should propose tasks only, not automatically message candidates or discipline staff.
-- Storage: encrypted object store, encrypted DB and backups, key rotation, strict service permissions, access audit, tested restoration and lifecycle retention. SQLite and local directory are a development choice; production needs Postgres, durable queue, leases, job heartbeats, transaction/outbox consistency and storage checksums. No automated deletion or legal hold implemented here; design before storing real data. Ensure any eventual deletion purges original, corrections, derived indexes, exports and backup lifecycle according to policy.
-- Reliability: cap body size at reverse proxy; sandbox malicious media, validate signatures, stream large media. Current local upload cap is not a perimeter DoS protection. Prevent public exposure; run API on loopback. Restrict admin token to authorized operator; don't embed it in desktop installer. Add rate limiting, CSRF protection if switching to cookie auth, CSP, monitoring and audit integrity before production.
-- Audit: no employee performance inference from missing recordings, uncertain AI sentiment, or incomplete call metadata. Escalation is review-only. Implement access review, incident response, approved reporting recipients and retention controls. Audit log in pilot is not tamper-proof.
+## In place
+
+- Bearer tokens of 24 characters or more, compared in constant time. A separate ingest token that can only add records.
+- A strict content security policy and related headers; the pages insert content as text only.
+- Body size limits; audio uploads streamed to disk, and refused before reading without a token.
+- Manual deletion of a record with its derived data, and a backup and restore script.
+- An audit log of ingest, record and media reads, reviews, corrections and deletions.
+- Imported records and model output treated as untrusted; model results must quote their source segment.
+- Meetings leave the notetaker only when the operator sets `CORTEX_NOTICE=confirmed`.
+
+## Still required
+
+- **Scope and consent.** Only authorised business meetings and dedicated mailboxes. Give recording notice and obtain
+  permission as the relevant laws and contracts require; a written policy alone does not cover every case. Declined
+  consent, external restrictions and legitimate exclusions are not failures. Avoid personal, privileged HR or legal,
+  medical and unrelated content. No hidden recording and no bypassing of recording indicators. Provide a clear way to
+  correct and delete.
+- **Identity.** Replace shared tokens with per-person sign-in (Microsoft Entra OIDC with MFA), roles, access lists per
+  department and candidate, checks on every query and per-person audit entries. Apply permissions before search, model
+  context, exports, playback and downloads. Keep restricted material separate, and do not expose candidate folders to
+  broad audiences.
+- **Credentials and supply chain.** Separate least-privilege service identities, rotation, a key vault or certificates,
+  TLS, limits on outgoing network access. A local or organisation-controlled model server. Pinned models and
+  dependencies, scanned images, sandboxed media parsing. Model output may propose tasks only; never message candidates
+  or discipline staff automatically.
+- **Storage.** Encrypted database, files and backups with key rotation, strict permissions, retention periods and legal
+  hold. SQLite and a local folder are a development choice. Deletion must also follow through to other records'
+  summaries, the notetaker's own transcripts and backups, which it does not today (see [limits](../README.md#limits)).
+- **Operations.** Request limits at a proxy, rate limiting, CSRF protection if sign-in moves to cookies, monitoring, and
+  a tamper-evident audit log (the present one is an ordinary table).
+- **Use of results.** No judgement of employee performance from missing recordings, uncertain sentiment or incomplete
+  call data. Escalation is for human review only. Access reviews, incident response and named report recipients.

@@ -106,6 +106,7 @@ def test_page_has_nothing_inline_and_no_docs(client):
     page = client.get("/").text
     assert "<style" not in page and not re.search(r"<script(?![^>]*\ssrc=)", page)
     assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
     assert client.get("/redoc").status_code == 404
 
 

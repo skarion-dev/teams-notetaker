@@ -14,6 +14,7 @@ x-cortex: &cortex
   <<: *common
   profiles: [cortex]
   image: teams-notetaker-cortex
+  init: true  # passes the stop signal on, so that stopping does not wait and then kill a job
   mem_limit: 256m
   cpus: 1
   volumes: [cortex-data:/data]

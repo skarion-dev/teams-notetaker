@@ -36,6 +36,30 @@ services:
     pull_policy: never  # the image cortex-api builds
     command: [python, -m, cortex.worker]
 
+  # Reads from Microsoft 365. Runs only with COMPOSE_PROFILES=cortex,graph, and does nothing until
+  # GRAPH_ENABLED and GRAPH_AUTHORIZED_POLICY are both true. See docs/DEVELOPER_GUIDE.md.
+  cortex-graph:
+    <<: *cortex
+    profiles: [graph]
+    pull_policy: never
+    command: [python, -m, cortex.graph]
+    environment:  # the Microsoft credentials go to this service only, and it gets none of the others' tokens
+      CORTEX_DATA: /data
+      GRAPH_TENANT_ID: ${GRAPH_TENANT_ID:-}
+      GRAPH_CLIENT_ID: ${GRAPH_CLIENT_ID:-}
+      GRAPH_CLIENT_SECRET: ${GRAPH_CLIENT_SECRET:-}
+      GRAPH_APPROVED_USER_IDS: ${GRAPH_APPROVED_USER_IDS:-}
+      GRAPH_APPROVED_MAILBOX_IDS: ${GRAPH_APPROVED_MAILBOX_IDS:-}
+      GRAPH_ENABLED: ${GRAPH_ENABLED:-false}
+      GRAPH_AUTHORIZED_POLICY: ${GRAPH_AUTHORIZED_POLICY:-false}
+      GRAPH_MEETING_DETAILS: ${GRAPH_MEETING_DETAILS:-false}
+      GRAPH_RECORDINGS: ${GRAPH_RECORDINGS:-false}
+      GRAPH_CALL_RECORDS: ${GRAPH_CALL_RECORDS:-false}
+      GRAPH_ADHOC: ${GRAPH_ADHOC:-false}
+      GRAPH_EMAIL: ${GRAPH_EMAIL:-false}
+      GRAPH_LOOKBACK_DAYS: ${GRAPH_LOOKBACK_DAYS:-7}
+      GRAPH_POLL_SECONDS: ${GRAPH_POLL_SECONDS:-900}
+
   postgres:
     <<: *common
     image: postgres:17-alpine

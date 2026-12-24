@@ -2,18 +2,34 @@
 
 Two things are separate here. The notetaker in this repository joins a meeting as a guest when someone asks it to, and
 its transcript can be sent to Cortex. This page is about the other route: Cortex reading what Microsoft 365 already
-holds, and automatic recording. None of it has been run against a live tenant, and the server does not run it.
+holds, and automatic recording. None of it has been run against a live tenant. On the server it is off unless switched on.
 
 ## Stage A: existing artifact ingestion (implemented, tested only with a stand-in)
 
-1. Create a dedicated Entra app registration for the pilot in Skarion's tenant. Prefer certificate/managed identity in production; client secret is supported in this pilot. Assign only required application permissions, with admin consent. Test approved organizer users in a sandbox or separate business cohort; never use personal, privileged legal or HR channels as test data.
-2. Meeting transcript polling: `OnlineMeetingTranscript.Read.All`; configure applicable Teams application access policy and tenant transcript Graph-access settings. Optional meeting metadata: `OnlineMeetings.Read.All` plus application access policy. Optional recordings: `OnlineMeetingRecording.Read.All`. Optional ad hoc: `CallTranscripts.Read.All` (broader tenant scope, separately authorize). Optional call records: `CallRecords.Read.All` (tenant-wide grant, app applies server-side approved-participant filter). Optional mail: `Mail.Read` with Exchange Application RBAC scoping to dedicated business mailboxes; separate service principal recommended. Do not grant broad app mail access when narrower access can be configured.
-3. Add approved Entra user object GUIDs (not emails) to `GRAPH_APPROVED_USER_IDS`. `GRAPH_APPROVED_MAILBOX_IDS` must be a separately approved subset for mail. Set tenant/client/secret. Turn `GRAPH_ENABLED=true`, `GRAPH_AUTHORIZED_POLICY=true` only after administrator validates notices, recording authorization, access controls and cohort. Enable optional flags separately.
-4. From `cortex/`, run `python -m cortex.graph --once` and inspect **Coverage**, Sync health. Then `python -m cortex.graph`
-   for periodic sync, or `docker compose --profile graph up --build` in `cortex/`. Graph access may be blocked by admin settings or restricted by meeting type/licensing. No bypass on 403. Repeated overlapping lookback windows deduplicate by provider artifact ID; monitor missed periods longer than lookback. Call records expire after 30 days; investigate gaps promptly. A provider artifact and call record have different IDs; manual reconciliation is deliberately used until mapping is validated. An item deleted in Cortex is not imported again. Recording and transcript are separate artifacts (multiple recording segments or recurring meetings can share an onlineMeeting ID). Do not merge solely on meeting ID/join URL.
-5. Native recording download is optional, streamed to disk and capped by `CORTEX_MAX_UPLOAD_MB`. A download that needs a
-   redirect or is too large is rejected and logged, not fetched from an unchecked address. Before production, use encrypted
-   storage and follow approved Microsoft redirect targets. Recordings also need a worker with speech recognition.
+`cortex/graph.py` polls for, per approved user: transcripts of scheduled meetings that user organised; and, each only
+when switched on, meeting titles and invitees, recordings, call records, transcripts of ad hoc calls in which the user
+started the transcription, and mail of approved mailboxes. Setting it up, checking access and testing it are in the
+[developer guide](../../docs/DEVELOPER_GUIDE.md); running it on the server is in
+[operations](../../docs/OPERATIONS.md#turn-on-graph).
+
+- **Access.** Application permissions with admin consent. The meeting APIs also need a Teams application access policy
+  per user. The ad hoc transcript and call record permissions reach the whole tenant; only the code limits them to
+  approved users. Mail is granted to dedicated mailboxes in Exchange.
+- **Tenant settings.** Graph access to transcripts and speaker attribution are off by default. With attribution off the
+  text is imported without names.
+- **Not covered.** Channel meetings (the v1.0 list does not serve them), meetings organised by others, ad hoc
+  recordings, and anything never transcribed or recorded. No bypass when Graph refuses.
+- **Duplicates.** Overlapping lookback periods are deduplicated by meeting or call ID and artifact ID. A transcript and a
+  recording are separate records, as are recurring occurrences. An item deleted in Cortex is not imported again. Do not
+  merge on meeting ID or join link alone. The notetaker's transcript of the same meeting is a separate record.
+- **Gaps.** Microsoft keeps call records for 30 days; the lookback is at most 29. Call records and transcripts are
+  matched by hand until a reliable mapping is shown.
+- **Recordings.** Streamed to disk, capped by `CORTEX_MAX_UPLOAD_MB`. A redirect or an oversized file is rejected and
+  logged. They need a worker with speech recognition, which the server does not have. Before production use encrypted
+  storage.
+
+Before production prefer a certificate or managed identity to a client secret, and a separate app for mail. Never use
+personal, privileged legal or HR channels as test data.
 
 ## Stage B: automatic recording for supported scheduled meetings (not implemented)
 
@@ -34,11 +50,21 @@ Developer tickets:
 - T5: test scheduled, recurring, channel, internal 1:1, group ad hoc, external organizer, denial, recording opt-out, simultaneous calls and network interruption. No launch until administrator approves supported coverage matrix. For unsupported scenarios, mark explicitly and preserve non-recording workflow.
 
 ## References (official)
+
+Stage A was compared with these pages in December 2026.
+
 - https://learn.microsoft.com/en-us/microsoftteams/platform/graph-api/meeting-transcripts/overview-transcripts
 - https://learn.microsoft.com/en-us/graph/api/onlinemeeting-getalltranscripts?view=graph-rest-1.0
 - https://learn.microsoft.com/en-us/graph/api/onlinemeeting-getallrecordings?view=graph-rest-1.0
 - https://learn.microsoft.com/en-us/graph/api/adhoccall-getalltranscripts?view=graph-rest-1.0
+- https://learn.microsoft.com/en-us/graph/api/calltranscript-get?view=graph-rest-1.0
+- https://learn.microsoft.com/en-us/graph/api/callrecording-get?view=graph-rest-1.0
+- https://learn.microsoft.com/en-us/graph/api/onlinemeeting-get?view=graph-rest-1.0
 - https://learn.microsoft.com/en-us/graph/api/callrecords-cloudcommunications-list-callrecords?view=graph-rest-1.0
+- https://learn.microsoft.com/en-us/graph/api/user-list-messages?view=graph-rest-1.0
+- https://learn.microsoft.com/en-us/graph/cloud-communication-online-meeting-application-access-policy
+- https://learn.microsoft.com/en-us/microsoftteams/meeting-transcript-api-access
+- https://learn.microsoft.com/Exchange/permissions-exo/application-rbac
 - https://learn.microsoft.com/en-us/graph/teams-changenotifications-callrecording-and-calltranscript
 - https://learn.microsoft.com/en-us/microsoftteams/teams-recording-compliance
 - https://learn.microsoft.com/en-us/microsoftteams/platform/bots/calls-and-meetings/requirements-considerations-application-hosted-media-bots

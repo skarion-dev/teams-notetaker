@@ -50,7 +50,51 @@ To replace a Cortex token, delete its line from `.env` and run `sh setup.sh` whe
 
 Optional settings on the server are `CORTEX_LLM_URL` and `CORTEX_LLM_MODEL`. The default address points inside the
 container, so a model needs an address the containers can reach. No other Cortex setting is passed through by
-`deploy/compose.yaml`.
+`deploy/compose.yaml`, apart from the `GRAPH_*` settings below.
+
+## Turn on Graph
+
+The `cortex-graph` service reads from Microsoft 365. It is off unless asked for, has never run on the server or against
+a tenant, and needs the Entra app, permissions and approved test users of the
+[developer guide](DEVELOPER_GUIDE.md). Cortex must be on.
+
+1. Add to `.env` on the server, with values from the guide. Use `true` only for features whose permission is granted:
+
+   ```
+   COMPOSE_PROFILES=cortex,graph
+   GRAPH_TENANT_ID=...
+   GRAPH_CLIENT_ID=...
+   GRAPH_CLIENT_SECRET=...
+   GRAPH_APPROVED_USER_IDS=...
+   GRAPH_MEETING_DETAILS=false
+   ```
+
+2. Run the workflow (or `sh setup.sh` when no meeting is on). `cortex-graph` starts and waits; it syncs nothing yet.
+3. Test access. This imports and stores nothing:
+
+   ```bash
+   docker compose exec -T cortex-graph python -m cortex.graph --check
+   ```
+
+   After any change to a `GRAPH_*` line, run `docker compose up -d cortex-graph` first, or the service keeps the old
+   values.
+
+4. Only once the users, notices and processing are approved, add `GRAPH_ENABLED=true` and
+   `GRAPH_AUTHORIZED_POLICY=true` to `.env`, then:
+
+   ```bash
+   docker compose up -d cortex-graph
+   docker compose exec -T cortex-graph python -m cortex.graph --once
+   ```
+
+   The service then syncs by itself every 15 minutes. **Coverage**, Sync health, shows each run.
+
+A deploy checks that the container stays up, not that Microsoft accepts its requests: after a secret expires or a
+permission is removed, only Sync health and `--check` show it.
+
+To stop syncing, set `GRAPH_ENABLED=false` and run `docker compose up -d cortex-graph`. To remove the service, set
+`COMPOSE_PROFILES=cortex` and run the workflow; what it imported stays. Remove the credentials from `.env` and delete
+the secret in Entra when testing ends.
 
 ## Back up Cortex
 
@@ -116,11 +160,12 @@ Limits:
 | A record stays `processing` after a restart | Wait about 2 minutes; it is queued again by itself. A restart counts as one of its 3 attempts. |
 | `cortex: meeting N not sent` in the notetaker log | It is retried. Check that `cortex-api` is running and that `CORTEX_TOKEN`, if set in `.env`, matches. |
 | "Refused by Cortex" | It is not tried again. Download the text and import it by hand. |
+| `partial` or `error` in Sync health | Run `--check` (see [Turn on Graph](#turn-on-graph)) and look up its line in the [developer guide](DEVELOPER_GUIDE.md). |
 | Cortex data is damaged | Restore the latest backup. |
 
 ## Turn Cortex off
 
-Remove `COMPOSE_PROFILES` and `CORTEX_NOTICE` from `.env`, then run the workflow (or `sh setup.sh` when no meeting is
+Remove `COMPOSE_PROFILES` (which also removes the Graph service) and `CORTEX_NOTICE` from `.env`, then run the workflow (or `sh setup.sh` when no meeting is
 on). The containers are removed; the data stays in the volume `teams-notetaker_cortex-data`. Meetings held while it is
 off are never sent, and neither are meetings still waiting to be sent when it was turned off.
 

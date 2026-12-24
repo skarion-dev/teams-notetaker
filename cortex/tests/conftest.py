@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -16,6 +18,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("CORTEX_INGEST_TOKEN", "b" * 32)
     for name in ("CORTEX_LLM_MODEL", "CORTEX_EMBED_MODEL", "CORTEX_MAX_UPLOAD_MB", "CORTEX_DIARIZATION_MODEL"):
         monkeypatch.delenv(name, raising=False)
+    # A developer's .env holds real tenant settings; no test may pick them up.
+    for name in [n for n in os.environ if n.startswith("GRAPH_")]:
+        monkeypatch.delenv(name)
     store.init()
 
 

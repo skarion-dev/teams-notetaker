@@ -24,6 +24,7 @@ A finished notetaker meeting can become a Cortex communication. Everything else 
 | Cortex in this repository, tested by CI | Both test suites run on every pull request |
 | Notetaker sends finished meetings to Cortex | Speakers and times survive; retries never duplicate; paused speech is never sent; off by default |
 | Optional Cortex services in the deployment | Notetaker-only deploys are unchanged when it is off; memory-capped; bound to the server itself |
+| Ready for a Graph trial | A preflight names what is missing; the poller can be switched on on the server, off by default; [developer guide](DEVELOPER_GUIDE.md) |
 | Recovery | A job interrupted by a crash is retried by itself, with a limit |
 | Large uploads | Streamed to disk, never held whole in memory |
 | Deletion and backup | One action removes a communication and what was derived from it; a backup can be restored |
@@ -42,10 +43,12 @@ Not verified:
 - The CI workflow has not run with these changes.
 - No check against a live Vexa that finished meetings are found and sent correctly.
 - No real speech model or language model has been run in Cortex.
-- No live Microsoft Graph tenant.
+- The `cortex-graph` service has not been run in a container.
+- No live Microsoft Graph tenant. The requests were compared with Microsoft's documentation only.
 - Nothing on the server.
 
-The next step is the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.md).
+The next steps are the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.md), and the Graph trial with test
+users, in the [developer guide](DEVELOPER_GUIDE.md).
 
 ## Capabilities
 
@@ -61,7 +64,7 @@ The next step is the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.
 | Corrections | Kept beside the raw text | Versioned evidence for commitments and decisions |
 | Commitments | Proposed; state can be changed | Date resolution, task integration, reminders |
 | Search and Ask | Word matching; optional local reranking | Stored multilingual embeddings and evaluation |
-| Teams transcripts and recordings by Graph | Polling code, tested with a stand-in | Tenant consent and live test |
+| Teams transcripts and recordings by Graph | Polling code and preflight, tested with a stand-in | Tenant consent and live test |
 | Call coverage | Call metadata and manual dispositions | Live validation, reliable matching of calls to records |
 | Outlook business mail | Optional polling code | Mailbox scope and live test |
 | Gmail, Teams chat, calendar | Not built | Scoped connectors and explicit approval |

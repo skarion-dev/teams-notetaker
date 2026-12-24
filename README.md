@@ -41,7 +41,9 @@ What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
 | `cortex/` | Cortex: API, web page, worker, Graph polling, desktop dictation, scripts and tests. See [cortex/README.md](cortex/README.md). |
 | `test_notetaker.py`, `test_deploy.py` | Tests for the notetaker and the deploy script. |
 | `.github/workflows/ci-cd.yml` | Tests, then deploy. |
-| `docs/` | [Plan](docs/PLAN.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md). |
+| `docs/` | [Developer guide](docs/DEVELOPER_GUIDE.md), [plan](docs/PLAN.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md). |
+
+**Developing, or connecting Microsoft Graph?** Start with the [developer guide](docs/DEVELOPER_GUIDE.md).
 
 ## Use the notetaker
 

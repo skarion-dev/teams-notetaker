@@ -68,7 +68,20 @@ for attempt in range(60):
         time.sleep(3)
 PY
 
-docker compose up -d notetaker
+# One bot at a time, also for calendar meetings: the server cannot carry two, and pause follows one.
+docker compose exec -T vexa python3 - <<'PY'
+import json, os, urllib.request
+def call(method, path, body=None):
+    req = urllib.request.Request("http://127.0.0.1:8001" + path, json.dumps(body).encode() if body else None,
+                                 {"X-Admin-API-Key": os.environ["ADMIN_TOKEN"], "Content-Type": "application/json"},
+                                 method=method)
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+user = call("GET", "/admin/users/email/panel@notetaker.local")
+print("bots at once:", call("PATCH", f"/admin/users/{user['id']}", {"max_concurrent_bots": 1})["max_concurrent_bots"])
+PY
+
+docker compose up -d notetaker bangla
 
 # Cortex comes last, so that nothing wrong with it can stop the notetaker from being set up.
 cortex=ok

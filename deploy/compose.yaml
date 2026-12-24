@@ -110,6 +110,7 @@ services:
       TRANSCRIPTION_SERVICE_URL: http://notetaker:18501  # the pause relay, then Whisper
       TRANSCRIPTION_SERVICE_TOKEN: ${RELAY_TOKEN}
       BOT_SPEAKER_SUBMIT_INTERVAL_SEC: "4"  # Vexa's 2 s asks more of the speech model than this server can give
+      RECORDING_ENABLED: "false"  # calendar bots would record otherwise, and there is nowhere to put it
     volumes: [state:/var/lib/vexa/state]
 
   notetaker:
@@ -124,6 +125,7 @@ services:
       RELAY_TOKEN: ${RELAY_TOKEN}
       PANEL_PASSWORD: ${PANEL_PASSWORD}
       STATE_FILE: /data/state.json
+      DATA_DIR: /data  # keeps each meeting's audio until bangla has looked at it
       NAMES: ${NAMES:-}  # names and words to listen for, e.g. your company and your team
       # Sending finished meetings to Cortex: off unless all three have a value (see cortex_on in notetaker.py).
       # With the cortex profile on, the address and token are those of the Cortex above unless .env says otherwise.
@@ -136,5 +138,27 @@ services:
     volumes:
       - ../notetaker.py:/app/notetaker.py:ro
       - panel:/data
+
+  # Rewrites a finished meeting's transcript when someone spoke Bangla. Idle, it uses next to nothing.
+  bangla:
+    <<: *common
+    image: fedirz/faster-whisper-server:latest-cpu@sha256:760e5e43d427dc6cfbbc4731934b908b7de9c7e6d5309c6a1f0c8c923a5b6030
+    mem_limit: 2g
+    cpus: 4
+    cpu_shares: 128  # idle processors only: the databases and live meetings come first
+    entrypoint: [/root/faster-whisper-server/.venv/bin/python, -u, /app/bilingual.py]
+    command: []
+    environment:
+      VEXA_URL: http://vexa:8056
+      VEXA_API_KEY: ${VEXA_API_KEY}
+      WHISPER_MODEL: ${WHISPER_MODEL}
+      NAMES: ${NAMES:-}
+      OMP_NUM_THREADS: "4"
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - ./bilingual.py:/app/bilingual.py:ro
+      - panel:/data
+      - models:/root/.cache/huggingface:ro
+      - ../models:/models:ro  # too big for the repository: bilingual.py says where they come from
 
 volumes: {pgdata: {}, models: {}, state: {}, panel: {}, cortex-data: {}}

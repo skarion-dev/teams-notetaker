@@ -36,7 +36,7 @@ print("busy" if json.load(urllib.request.urlopen(request, timeout=30))["meeting"
     75) cortex=failed ;; # only Cortex: finish the notetaker's rollout, then fail the run
     *) exit "$rc" ;;
   esac
-  docker compose up -d --force-recreate notetaker # it reads notetaker.py only when it starts
+  docker compose up -d --force-recreate notetaker bangla # they read their code only when they start
 
   # The page must answer and ask for its password, and every service must stay up.
   code=000

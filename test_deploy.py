@@ -152,7 +152,7 @@ class Deploy(unittest.TestCase):
 
     def assert_notetaker_updated(self):
         self.assertEqual((self.root / "notetaker.py").read_text(), "new")
-        self.assertIn("up -d --force-recreate notetaker", self.docker())
+        self.assertTrue(any(x.startswith("up -d --force-recreate notetaker") for x in self.docker()), self.docker())
 
     def test_the_old_script_can_put_the_new_archive_live(self):
         self.env_file(ENV)

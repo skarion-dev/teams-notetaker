@@ -5,6 +5,8 @@ import http.client
 import io
 import json
 import os
+import random
+import struct
 import tempfile
 import time
 import unittest
@@ -20,13 +22,29 @@ def flac_upload(seconds, rate=16000):
     return b"--x\r\n\r\nfLaC" + bytes(14) + v.to_bytes(8, "big") + bytes(16) + b"\r\n--x--"
 
 
+def noise(seconds, seed=1):
+    """Audio unlike any other stretch of it, as speech is."""
+    values = random.Random(seed)
+    return b"".join(struct.pack("<h", values.randrange(-3000, 3000)) for _ in range(int(seconds * 16000)))
+
+
+def wav_upload(pcm):
+    fmt = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+    wav = (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(pcm)) + pcm)
+    return b"--x\r\n\r\n" + wav + b"\r\n--x--"
+
+
+def cut(pcm, start, end):
+    return pcm[int(start * 32000):int(end * 32000)]
+
+
 def said(second, speaker, text):
     return {"start": second, "absolute_start_time": f"2026-12-24T17:37:{second:02d}.000000Z",
             "speaker": speaker, "text": text}
 
 
 class Vexa(n.Base):
-    bots, calls = [], []
+    bots, calls, calendars, planned = [], [], [], []
     meetings = [{"id": 1, "start_time": "2026-12-23T10:00:00Z"},
                 {"id": 2, "start_time": "2026-12-24T17:37:16Z"},
                 {"id": 3, "start_time": "2026-12-24T18:00:00Z"},  # got in, nobody spoke
@@ -37,6 +55,12 @@ class Vexa(n.Base):
     def do_GET(self):
         if self.path == "/bots/status":
             return self.reply(200, {"running_bots": self.bots})
+        if self.path == "/user/calendars":
+            return self.reply(200, {"calendars": self.calendars})
+        if self.path == "/user/calendar/sync":
+            return self.reply(200, {"last_sync": "2026-12-25T01:00:00+00:00", "last_error": None})
+        if self.path.startswith("/meetings?status=scheduled"):
+            return self.reply(200, {"meetings": self.planned})
         if self.path.startswith("/meetings?"):
             return self.reply(200, {"meetings": self.meetings})
         if self.path.startswith("/transcripts/by-id/"):
@@ -47,13 +71,24 @@ class Vexa(n.Base):
         self.reply(200, {"segments": [{"speaker": "A", "text": "hello", "completed": True}]})
 
     def do_POST(self):
-        self.calls.append(("POST", self.path, json.loads(self.body())))
-        self.bots.append({"native_meeting_id": "19:meeting_x@thread.v2"})
-        self.reply(201, {"native_meeting_id": "19:meeting_x@thread.v2"})
+        payload = json.loads(self.body() or b"null")
+        self.calls.append(("POST", self.path, payload))
+        if self.path == "/user/calendars":
+            self.calendars.append({"id": "c1", "ics_url_masked": "outlook.office365.com/\u2026.ics"})
+            return self.reply(201, self.calendars[-1])
+        if self.path != "/bots":
+            return self.reply(200, {})
+        self.bots.append({"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"})
+        self.reply(201, {"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"})
 
     def do_DELETE(self):
         self.calls.append(("DELETE", self.path, None))
-        self.bots.clear()
+        if self.path.startswith("/user/calendars/"):
+            self.calendars.clear()
+        elif self.path.startswith("/meetings/"):
+            self.planned[:] = [m for m in self.planned if m["id"] != int(self.path.rsplit("/", 1)[1])]
+        else:
+            self.bots.clear()
         self.reply(200, {"status": "stopping"})
 
 
@@ -73,12 +108,16 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(tempfile.mkdtemp(), "state.json")
         self.state = n.State(self.path)
-        self.servers = [n.serve(h, "127.0.0.1", 0, self.state) for h in (Vexa, Whisper, n.Panel, n.Relay)]
+        self.data = tempfile.mkdtemp()
+        n.CFG["data_dir"] = self.data
+        self.addCleanup(n.CFG.update, data_dir="")
+        self.servers = [n.serve(h, "127.0.0.1", 0, self.state, n.Recorder(self.data))
+                        for h in (Vexa, Whisper, n.Panel, n.Relay)]
         urls = [f"http://127.0.0.1:{s.server_port}" for s in self.servers]
         n.CFG.update(vexa=urls[0], whisper=urls[1], vexa_key="k", relay_token="t", user="u", password="p")
         self.panel, self.relay = urls[2], urls[3]
-        Vexa.bots.clear()
-        Vexa.calls.clear()
+        for kept in (Vexa.bots, Vexa.calls, Vexa.calendars, Vexa.planned):
+            kept.clear()
         Whisper.hits, Whisper.meanwhile = 0, None
 
     def tearDown(self):
@@ -97,6 +136,65 @@ class Tests(unittest.TestCase):
             headers["X-Panel"] = "1"
         status, raw = n.call(method, self.panel + path, json.dumps(body).encode() if body else None, headers)
         return status, raw
+
+    def kept(self, meeting_id):
+        """The audio files of a meeting, oldest first."""
+        folder = os.path.join(self.data, "audio", str(meeting_id))
+        names = sorted(os.listdir(folder), key=lambda f: int(f[:-4])) if os.path.isdir(folder) else []
+        out = []
+        for name in names:
+            with open(os.path.join(folder, name), "rb") as f:
+                out.append(f.read())
+        return out
+
+    def test_keeps_resent_audio_only_once(self):
+        stretch, recorder = noise(20), n.Recorder(self.data)
+        # Vexa sends a growing clip, then one that has lost its beginning, then only the latest part.
+        for start, end in ((0, 6), (0, 10), (4, 14), (13, 20), (13, 18)):
+            recorder.add(7, cut(stretch, start, end), 1000 + end)
+        self.assertEqual(self.kept(7), [stretch])
+        other = noise(3, seed=2)
+        recorder.add(7, other, 1030)
+        self.assertEqual(self.kept(7), [stretch, other])
+
+    def test_audio_is_matched_past_leading_silence_and_silence_alone_is_not_kept(self):
+        recorder, spoken = n.Recorder(self.data), bytes(32000) + noise(4)
+        recorder.add(7, bytes(64000), 1000)
+        self.assertEqual(self.kept(7), [])
+        recorder.add(7, cut(spoken, 0, 3), 1003)
+        recorder.add(7, spoken, 1005)
+        self.assertEqual(self.kept(7), [spoken])
+
+    def test_audio_resent_from_a_pause_is_blanked(self):
+        pcm = noise(20)
+        out = n.silence_pauses(pcm, 1020, [[1005, 1008]])  # blanked from 1 s before to 3 s after
+        self.assertEqual(out, cut(pcm, 0, 4) + bytes(7 * 32000) + cut(pcm, 11, 20))
+
+    def test_relay_keeps_audio_only_when_not_paused(self):
+        def send(pcm):
+            n.call("POST", self.relay + "/v1/audio/transcriptions", wav_upload(pcm), {"Authorization": "Bearer t"})
+
+        self.state.reset("19:x", 7)
+        first = noise(3)
+        send(first)
+        self.state.pause()
+        send(noise(3, seed=2))
+        self.assertEqual(self.kept(7), [first])
+
+    def test_rewritten_transcript_replaces_the_live_one(self):
+        os.makedirs(os.path.join(self.data, "transcripts"))
+        line = {"time": "2026-12-24T17:37:32Z", "speaker": "A", "text": "\u0986\u09ae\u09be\u09b0 \u0995\u09be\u099c"}
+        with open(n.final_path(2), "w", encoding="utf-8") as f:
+            json.dump([line], f, ensure_ascii=False)
+        self.assertEqual(json.loads(self.ui("GET", "/api/meetings/2")[1])["lines"], [line])
+        self.assertIn(line["text"], self.ui("GET", "/api/meetings/2.txt?tz=0")[1].decode())
+        listed = {m["id"]: m for m in json.loads(self.ui("GET", "/api/meetings")[1])["meetings"]}
+        self.assertEqual((listed[2]["lines"], listed[2]["pending"]), (1, False))
+
+    def test_meeting_still_to_be_checked_is_listed_even_with_no_lines(self):
+        os.makedirs(os.path.join(self.data, "audio", "3"))  # all Bangla: the English model may hear nothing
+        listed = {m["id"]: m for m in json.loads(self.ui("GET", "/api/meetings")[1])["meetings"]}
+        self.assertTrue(listed[3]["pending"])
 
     def test_reads_clip_length(self):
         self.assertEqual(n.audio_seconds(flac_upload(12.5)), 12.5)
@@ -202,10 +300,68 @@ class Tests(unittest.TestCase):
         for path in ("/api/meetings", "/api/meetings/2", "/api/meetings/2.txt"):
             self.assertEqual(self.ui("GET", path, password="wrong")[0], 401, path)
 
+    def speak(self, seed):
+        n.call("POST", self.relay + "/v1/audio/transcriptions", wav_upload(noise(2, seed)),
+               {"Authorization": "Bearer t"})
+
+    def test_follows_a_meeting_joined_from_the_calendar(self):
+        self.speak(1)  # no meeting yet
+        Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})
+        n.follow(self.state)
+        self.speak(2)
+        self.assertEqual((self.state.meeting, self.state.meeting_id, len(self.kept(11))), ("19:a", 11, 1))
+        Vexa.bots.clear()
+        n.follow(self.state)
+        self.speak(3)  # after it ended
+        self.assertEqual(len(self.kept(11)), 1)
+
+    def test_a_pause_lasts_until_a_different_meeting_begins(self):
+        Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})
+        self.ui("POST", "/api/pause")  # before the watcher has noticed this meeting
+        n.follow(self.state)
+        self.assertTrue(self.state.paused_since)
+        Vexa.bots.clear()
+        n.follow(self.state)
+        Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})  # a blip, not a new meeting
+        n.follow(self.state)
+        self.assertTrue(self.state.paused_since)
+        Vexa.bots[:] = [{"id": 12, "native_meeting_id": "19:b"}]
+        n.follow(self.state)
+        self.assertFalse(self.state.paused_since)
+
+    def calendar(self):
+        return json.loads(self.ui("GET", "/api/calendar")[1])
+
+    def test_calendar_is_connected_shown_and_turned_off_again(self):
+        self.assertEqual(self.calendar(), {"on": False})
+        for bad in ("", "http://outlook.example/c.ics", "not a link"):
+            self.assertEqual(self.ui("POST", "/api/calendar", {"url": bad})[0], 400, bad)
+        self.assertEqual(self.calendar(), {"on": False})
+        self.assertEqual(self.ui("POST", "/api/calendar", {"url": "webcal://outlook.example/c.ics"})[0], 200)
+        sent = next(c[2] for c in Vexa.calls if c[1] == "/user/calendars")
+        self.assertEqual((sent["ics_url"], sent["auto_join"], sent["bot_name"]),
+                         ("https://outlook.example/c.ics", True, "Skarion Notetaker"))
+
+        def planned(number, hour, native="19:p", **data):
+            return {"id": number, "status": "scheduled", "native_meeting_id": native,
+                    "data": {"scheduled_at": f"2026-12-26T{hour}:00:00+00:00", "title": f"m{number}", **data}}
+
+        Vexa.planned[:] = [planned(2, "11"), planned(1, "09"), planned(3, "10", native=None),
+                           planned(4, "12", auto_join=False)]
+        shown = self.calendar()
+        self.assertEqual((shown["on"], [m["title"] for m in shown["next"]]), (True, ["m1", "m2"]))
+        self.assertEqual(self.ui("POST", "/api/calendar/off")[0], 200)
+        self.assertEqual((self.calendar(), Vexa.planned), ({"on": False}, []))
+
+    def test_calendar_needs_the_password(self):
+        self.assertEqual(self.ui("GET", "/api/calendar", password="wrong")[0], 401)
+        self.assertEqual(self.ui("POST", "/api/calendar/off", csrf=False)[0], 403)
+
     def test_join_pause_resume_leave(self):
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": "https://evil.example/x"})[0], 400)
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": LINK})[0], 201)
         self.assertFalse(Vexa.calls[0][2]["recording_enabled"])
+        self.assertEqual(n.State(self.path).meeting_id, 7)
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": LINK})[0], 409)
         self.ui("POST", "/api/pause")
         self.assertTrue(json.loads(self.ui("GET", "/api/state")[1])["paused"])
@@ -281,6 +437,20 @@ class Sending(unittest.TestCase):
         self.assertEqual(meeting, {"title": "Teams meeting 2026-12-24 17:37 UTC", "participants": [],
                                    "kind": "meeting", "consent": True, "occurred": "2026-12-24T17:37:16+00:00",
                                    "external_id": f"2-{int(n.moment('2026-12-24T17:37:16Z'))}", "source": "notetaker"})
+
+    def test_waits_for_the_bangla_rewrite_and_sends_that(self):
+        data = tempfile.mkdtemp()
+        n.CFG["data_dir"] = data
+        os.makedirs(os.path.join(data, "audio", "2"))  # not looked at yet
+        self.looks(3)
+        self.assertEqual(Cortex.got, [])
+        os.rmdir(os.path.join(data, "audio", "2"))
+        os.makedirs(os.path.join(data, "transcripts"))
+        with open(n.final_path(2), "w", encoding="utf-8") as f:
+            json.dump([{"time": "2026-12-24T17:37:48Z", "speaker": "A", "text": "\u09ac\u09be\u0982\u09b2\u09be"}], f)
+        self.looks()
+        self.assertEqual(self.sent(), ["2"])
+        self.assertIn("00:00:32.000 --> 00:00:33.000\n<v A>\u09ac\u09be\u0982\u09b2\u09be", Cortex.got[0][2]["text"])
 
     def test_what_is_said_cannot_break_the_cues_and_odd_times_are_tolerated(self):
         began = n.moment("2026-12-24T17:00:00Z")

@@ -10,3 +10,5 @@ seccomp-userns.json
 cortex/data/
 .venv/
 .pytest_cache/
+models/
+*.pcm

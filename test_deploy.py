@@ -4,6 +4,7 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -84,6 +85,8 @@ case "$*" in *18600*) [ "$CORTEX" = ok ] || [ "$CORTEX" = graph-crashes ] ;; *) 
 ''',
     "sleep": "#!/bin/sh\n",
 }
+if sys.platform == "darwin":  # the server has GNU sed, whose -i takes nothing after it; macOS's sed needs ""
+    STUBS["sed"] = '#!/bin/sh\nif [ "$1" = -i ]; then shift; exec /usr/bin/sed -i "" "$@"; fi\nexec /usr/bin/sed "$@"\n'
 
 
 def archive(files):

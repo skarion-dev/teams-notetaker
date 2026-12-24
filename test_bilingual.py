@@ -85,7 +85,7 @@ class Finished(unittest.TestCase):
         b.look(self.written + later, lambda name: self.ran.append(name) or works)
 
     def test_waits_for_the_audio_to_stop_and_for_no_meeting_to_be_on(self):
-        self.look(30)
+        self.look(b.QUIET - 10)
         self.meeting_on = True
         self.look(600)
         self.assertEqual(self.ran, [])

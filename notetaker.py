@@ -9,6 +9,7 @@ If switched on, it also sends the saved text of finished meetings to Cortex (see
 The relay also keeps the meeting's audio for deploy/bilingual.py, which rewrites
 the transcript in Bangla and English after the meeting and then deletes it.
 Given a calendar's ICS link, Vexa joins its meetings by itself; the panel follows along.
+With an app in your Microsoft 365, it also joins the meetings anyone there starts (deploy/org_meetings.py).
 """
 import array
 import base64
@@ -20,13 +21,17 @@ import math
 import os
 import re
 import struct
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy"))  # in the container: beside this
+from org_meetings import OrgMeetings  # noqa: E402
 
 TEAMS_HOSTS = ("teams.microsoft.com", "teams.live.com", "teams.microsoft.us")
 MARGIN_BEFORE, MARGIN_AFTER = 1.0, 3.0  # seconds dropped around each pause
@@ -304,6 +309,39 @@ def watch(state, every=5):
         time.sleep(every)
 
 
+JOINING = threading.Lock()  # one join at a time, whoever asks
+
+
+def teams_link(url):
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    return parts.scheme == "https" and any(host == h or host.endswith("." + h) for h in TEAMS_HOSTS)
+
+
+def add_to_meeting(state, url):
+    """Send the notetaker to a Teams meeting. Returns Vexa's (status, answer)."""
+    state.reset(None)
+    status, data = vexa("POST", "/bots", {"meeting_url": url, "bot_name": CFG["bot_name"], "recording_enabled": False})
+    if status < 300:
+        state.reset(data.get("native_meeting_id"), data.get("id"))
+    return status, data
+
+
+def join_started(state, url):
+    """Join a meeting that has just started: "joined", "already" (it is in it), "busy" or what went wrong."""
+    with JOINING:
+        try:
+            current = active_meeting()
+        except RuntimeError as e:
+            return str(e)
+        if current:
+            return "already" if current in unquote(url) else "busy"
+        if not teams_link(url):
+            return "not a Teams link"
+        status, data = add_to_meeting(state, url)
+        return "joined" if status < 300 else str(data.get("detail") or f"Vexa answered {status}")
+
+
 def vexa_or_raise(method, path, payload=None):
     status, data = vexa(method, path, payload)
     if status >= 300:
@@ -410,7 +448,8 @@ def saved_meetings():
             raise RuntimeError("Vexa could not give one of the transcripts")
         pending = being_checked(m["id"])
         if lines or pending:
-            out.append({"id": m["id"], "start": m["start_time"], "lines": len(lines), "pending": pending})
+            out.append({"id": m["id"], "start": m["start_time"], "lines": len(lines), "pending": pending,
+                        "rewritten": final_lines(m["id"]) is not None})
     return sorted(out, key=lambda m: m["start"], reverse=True)
 
 
@@ -664,9 +703,12 @@ class Panel(Base):
     def do_GET(self):
         if not self.authed():
             return
-        if self.path == "/":
-            return self.reply(200, PAGE.encode(), "text/html; charset=utf-8")
         url = urlsplit(self.path)
+        if url.path == "/":
+            return self.reply(200, PAGE.encode(), "text/html; charset=utf-8")
+        if url.path == "/api/microsoft":
+            org = getattr(self.server, "org", None)
+            return self.reply(200, org.status()) if org else self.reply(404, {"detail": "not found"})
         if url.path == "/api/calendar":
             try:
                 return self.reply(200, calendar_status())
@@ -702,6 +744,20 @@ class Panel(Base):
                 out["segments"] = [{"speaker": s.get("speaker"), "text": s.get("text")}
                                    for s in data.get("segments", [])]
         self.reply(200, out)
+
+    def microsoft(self, raw):
+        org = getattr(self.server, "org", None)
+        if not org:
+            return self.reply(404, {"detail": "not found"})
+        if self.path == "/api/microsoft/disconnect":
+            org.disconnect()
+            return self.reply(200, {"ok": True})
+        try:
+            asked = json.loads(raw)
+            problem = org.connect(str(asked["tenant"]), str(asked["client"]), str(asked["secret"]))
+        except (ValueError, KeyError, TypeError):
+            problem = "Fill in all three boxes."
+        self.reply(400 if problem else 200, {"detail": problem} if problem else {"ok": True})
 
     def calendar(self, raw):
         try:
@@ -748,6 +804,8 @@ class Panel(Base):
             return self.reply(200, {"ok": True})
         if self.path in ("/api/calendar", "/api/calendar/off"):
             return self.calendar(raw)
+        if self.path in ("/api/microsoft/connect", "/api/microsoft/disconnect"):
+            return self.microsoft(raw)
         try:
             current = active_meeting()
         except RuntimeError as e:
@@ -761,19 +819,18 @@ class Panel(Base):
             return self.reply(404, {"detail": "not found"})
         try:
             url = json.loads(raw).get("meeting_url", "").strip()
-            parts = urlsplit(url)
-            host = parts.hostname or ""
+            teams = teams_link(url)
         except (ValueError, AttributeError):
             return self.reply(400, {"detail": "That is not a meeting link."})
-        if parts.scheme != "https" or not any(host == h or host.endswith("." + h) for h in TEAMS_HOSTS):
+        if not teams:
             return self.reply(400, {"detail": "Paste a Microsoft Teams meeting link."})
-        if current:
-            return self.reply(409, {"detail": "Already in a meeting. Leave it first."})
-        state.reset(None)
-        status, data = vexa("POST", "/bots", {"meeting_url": url, "bot_name": CFG["bot_name"],
-                                             "recording_enabled": False})
-        if status < 300:
-            state.reset(data.get("native_meeting_id"), data.get("id"))
+        with JOINING:
+            try:
+                if active_meeting():  # it may have joined by itself a moment ago
+                    return self.reply(409, {"detail": "Already in a meeting. Leave it first."})
+            except RuntimeError as e:
+                return self.reply(502, {"detail": str(e)})
+            status, data = add_to_meeting(state, url)
         self.reply(status, data)
 
 
@@ -793,6 +850,7 @@ PAGE = """<!doctype html>
  #past details{flex:1 1 16rem}
  #past small{flex-basis:100%}
  summary{cursor:pointer}
+ label{display:block;margin-top:.6rem}
 </style>
 <h1>Notetaker</h1>
 <label for="url">Teams meeting link</label>
@@ -804,8 +862,37 @@ PAGE = """<!doctype html>
  <button id="leave">Leave meeting</button>
 </div>
 <p id="status" role="status"></p><p id="msg" role="alert"></p>
+<p id="live-note" hidden>The live text is English only. Bangla is written properly a few minutes after the meeting.</p>
 <div id="log"></div>
 <h2>Join meetings automatically</h2>
+<div id="ms-setup" hidden>
+ <p>The notetaker can join every meeting anyone in your organisation starts, also with Meet now. That takes an app
+ in your Microsoft 365, approved once by an administrator. It lets this server read everyone&rsquo;s Teams chats,
+ where it only looks for a meeting starting. Tell your people first.</p>
+ <ol>
+  <li>On <a href="https://entra.microsoft.com" target="_blank" rel="noopener">entra.microsoft.com</a> open
+   App registrations, New registration. Name it Skarion Notetaker, for this organization only, and Register.</li>
+  <li>API permissions, Add a permission, Microsoft Graph, <b>Application</b> permissions: tick Chat.Read.All
+   and User.Read.All, add them, then press Grant admin consent.</li>
+  <li>Certificates &amp; secrets, New client secret. Copy its <b>Value</b> at once.</li>
+  <li>Overview: copy the two IDs. Paste all three here.</li>
+ </ol>
+ <label for="ms-tenant">Directory (tenant) ID</label>
+ <input id="ms-tenant" autocomplete="off">
+ <label for="ms-client">Application (client) ID</label>
+ <input id="ms-client" autocomplete="off">
+ <label for="ms-secret">Client secret value (keep it private)</label>
+ <input id="ms-secret" type="password" autocomplete="off">
+ <button id="ms-connect">Turn on</button>
+</div>
+<div id="ms-running" hidden>
+ <p id="ms-state"></p>
+ <p id="ms-last"></p>
+ <button id="ms-off">Turn off</button>
+</div>
+<p id="ms-msg" role="alert"></p>
+<details id="cal-box">
+<summary>Also join meetings on your calendar, such as ones another company runs</summary>
 <div id="cal-setup" hidden>
  <p>Paste your calendar&rsquo;s ICS link, and the notetaker joins every meeting in it that has a meeting link.
  In Outlook on the web: Settings, Calendar, Shared calendars, Publish a calendar, choose
@@ -819,6 +906,7 @@ PAGE = """<!doctype html>
  <ul id="cal-next"></ul>
  <button id="cal-off">Turn off</button>
 </div>
+</details>
 <h2>Saved transcripts</h2>
 <p id="past-note">Loading&hellip;</p>
 <ul id="past"></ul>
@@ -849,6 +937,7 @@ async function refresh() {
   $('leave').disabled = !s.meeting;
   $('pause').disabled = !s.meeting || s.paused;
   $('resume').disabled = !s.paused;
+  $('live-note').hidden = !s.meeting;
   $('log').replaceChildren(...(s.meeting ? s.segments.map(line) : []));
 }
 async function showLines(box, id) {
@@ -870,7 +959,7 @@ async function loadSaved() {
       save = document.createElement('a');
     const when = new Date(m.start).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
     title.textContent = `${when} \u00b7 ${m.lines} ${m.lines === 1 ? 'line' : 'lines'}`
-      + (m.pending ? ' \u00b7 checking for Bangla\u2026' : '');
+      + (m.pending ? ' \u00b7 checking for Bangla\u2026' : m.rewritten ? ' \u00b7 Bangla + English' : '');
     box.dataset.id = m.id;
     box.ontoggle = () => { if (box.open) showLines(text, m.id); };
     box.open = open.has(String(m.id));
@@ -894,6 +983,7 @@ async function loadCalendar() {
   $('cal-setup').hidden = c.on;
   $('cal-running').hidden = !c.on;
   if (!c.on) return;
+  $('cal-box').open = true;
   const when = t => new Date(t).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
   $('cal-state').textContent = `On, reading ${c.link}. ` + (c.error ? 'Problem: ' + c.error
     : !c.checked ? 'Not read yet.'
@@ -909,6 +999,34 @@ $('cal-on').onclick = async () => {
 };
 $('cal-off').onclick = () => post('/api/calendar/off');
 loadCalendar(); setInterval(loadCalendar, 30000);
+async function loadMicrosoft() {
+  const r = await fetch('/api/microsoft');
+  if (!r.ok) return;
+  const m = await r.json();
+  $('ms-setup').hidden = m.on;
+  $('ms-running').hidden = !m.on;
+  if (!m.on) return;
+  const time = t => new Date(t).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  $('ms-state').textContent = m.error ? 'On, but there is a problem: ' + m.error
+    : m.checked ? `On. Watching ${m.people} people for a meeting starting (checked ${time(m.checked)}).`
+    : 'On. Starting to watch.';
+  const said = {joined: 'the notetaker joined', already: 'the notetaker was already there',
+    busy: 'the notetaker is in another meeting'};
+  $('ms-last').textContent = m.last
+    ? `Last: ${m.last.title}, started ${time(m.last.time)}: ${said[m.last.result] || m.last.result}.` : '';
+}
+async function microsoft(action, body) {
+  $('ms-msg').textContent = action === 'connect' ? 'Checking with Microsoft\u2026' : '';
+  const r = await fetch('/api/microsoft/' + action,
+    {method:'POST', headers:{'X-Panel':'1'}, body: JSON.stringify(body || {})});
+  $('ms-msg').textContent = r.ok ? '' : String((await r.json()).detail || r.status);
+  if (r.ok) $('ms-secret').value = '';
+  loadMicrosoft();
+}
+$('ms-connect').onclick = () => microsoft('connect',
+  {tenant: $('ms-tenant').value, client: $('ms-client').value, secret: $('ms-secret').value});
+$('ms-off').onclick = () => microsoft('disconnect');
+loadMicrosoft(); setInterval(loadMicrosoft, 10000);
 $('join').onclick = () => post('/api/join', {meeting_url: $('url').value});
 for (const a of ['pause','resume','leave']) $(a).onclick = () => post('/api/' + a);
 refresh(); setInterval(refresh, 3000);
@@ -951,6 +1069,9 @@ def main():
           recorder)
     threading.Thread(target=watch, args=(state,), daemon=True).start()
     start_sending(panel)
+    panel.org = OrgMeetings(os.path.join(os.path.dirname(CFG["state_file"]), "microsoft.json"),
+                            lambda url: join_started(state, url))
+    threading.Thread(target=panel.org.run, daemon=True).start()
     threading.Event().wait()
 
 

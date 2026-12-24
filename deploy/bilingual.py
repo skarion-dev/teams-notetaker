@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 DATA = os.environ.get("DATA_DIR", "/data")
 MODELS = os.environ.get("MODELS_DIR", "/models")
 THREADS = int(os.environ.get("OMP_NUM_THREADS", "2"))
-QUIET = 120  # seconds without new audio before a meeting counts as over
+QUIET = 30  # seconds without new audio before a meeting counts as over
 ENGLISH_SURE = 0.8  # the English model makes nonsense of Bangla, so it gets only what is clearly English
 LONGEST, GAP = 28, 3  # seconds: what a model takes in one go, and the pause that ends a turn
 # One wording at a time: weighing five takes several times the memory on long turns, which this server has not got.

@@ -137,6 +137,7 @@ services:
     ports: ["127.0.0.1:18500:18500"]  # the only published port, and only to the server itself
     volumes:
       - ../notetaker.py:/app/notetaker.py:ro
+      - ./org_meetings.py:/app/org_meetings.py:ro
       - panel:/data
 
   # Rewrites a finished meeting's transcript when someone spoke Bangla. Idle, it uses next to nothing.

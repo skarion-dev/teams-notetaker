@@ -13,6 +13,7 @@ import gc
 import json
 import os
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,8 @@ THREADS = int(os.environ.get("OMP_NUM_THREADS", "2"))
 QUIET = 120  # seconds without new audio before a meeting counts as over
 ENGLISH_SURE = 0.8  # the English model makes nonsense of Bangla, so it gets only what is clearly English
 LONGEST, GAP = 28, 3  # seconds: what a model takes in one go, and the pause that ends a turn
+# One wording at a time: weighing five takes several times the memory on long turns, which this server has not got.
+EFFORT = {"beam_size": 1, "best_of": 1}
 TRIES, KEEP = 3, 24 * 3600  # audio is deleted after this many failures, or this long, whatever happens
 
 
@@ -101,6 +104,8 @@ def rewrite(utterances, detect, transcriber, segments):
     transcriber("bn" or "en") loads that model and gives a function from [audio] to text.
     """
     scored = [(u, *detect(u[2])) for u in utterances]
+    del detect  # its model is not needed any more, and the next ones are large
+    gc.collect()
     if not any(bn >= 0.1 and bn > en and end - start >= 1.5 for (start, end, _), bn, en in scored):
         return None
     spoken = turns(scored, segments)
@@ -118,19 +123,30 @@ def rewrite(utterances, detect, transcriber, segments):
             for (start, _, _, speaker, _), text in zip(spoken, texts) if re.search(r"\w", text)]
 
 
+def sound(samples):
+    """The 16-bit samples as the models want them."""
+    import numpy
+
+    return numpy.asarray(samples, numpy.float32) / 32768
+
+
 def utterances(folder):
-    """The kept audio cut into [(start, end, audio)] at the pauses, in the order spoken."""
+    """The kept audio cut into [(start, end, samples)] at the pauses, in the order spoken.
+
+    The samples stay on disk until they are needed, so a long meeting takes no more memory than a short one.
+    """
     import numpy
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     options = VadOptions(min_silence_duration_ms=500, max_speech_duration_s=15, speech_pad_ms=200)
     found = []
     for name in os.listdir(folder):
-        if name.endswith(".pcm"):
-            audio = numpy.fromfile(os.path.join(folder, name), numpy.int16).astype(numpy.float32) / 32768
+        path = os.path.join(folder, name)
+        if name.endswith(".pcm") and os.path.getsize(path):
+            samples = numpy.memmap(path, numpy.int16, "r")
             began = int(name[:-4]) / 1000
-            found += [(began + s["start"] / 16000, began + s["end"] / 16000, audio[s["start"]:s["end"]])
-                      for s in get_speech_timestamps(audio, options)]
+            found += [(began + s["start"] / 16000, began + s["end"] / 16000, samples[s["start"]:s["end"]])
+                      for s in get_speech_timestamps(sound(samples), options)]
     return sorted(found, key=lambda u: u[0])
 
 
@@ -144,7 +160,7 @@ def detector():
     model = load(os.path.join(MODELS, "lid"))
 
     def detect(audio):
-        _, info = model.transcribe(audio, language=None)  # the words are never read, so this only guesses
+        _, info = model.transcribe(sound(audio), language=None)  # the words are never read, so this only guesses
         scores = dict(info.all_language_probs)
         return scores.get("bn", 0), scores.get("en", 0)
 
@@ -164,13 +180,18 @@ def transcriber(language):
         while busy():  # a new meeting has started: its live transcript needs the processor
             time.sleep(30)
         breath = numpy.zeros(4800, numpy.float32)  # 0.3 s, so words from two pieces do not run together
-        audio = numpy.concatenate([x for piece in pieces for x in (piece, breath)])
-        segments, _ = model.transcribe(audio, language=language, beam_size=5,
-                                       condition_on_previous_text=False, **options)
+        audio = numpy.concatenate([x for piece in pieces for x in (sound(piece), breath)])
+        segments, _ = model.transcribe(audio, language=language, condition_on_previous_text=False, **EFFORT,
+                                       **options)
         return " ".join(s.text.strip() for s in segments
                         if not (s.no_speech_prob > 0.6 and s.avg_logprob < -1))
 
     return say
+
+
+def peak_memory():
+    """The most this process has used, in GB."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6  # Linux counts in KB
 
 
 def meeting(meeting_id):
@@ -188,7 +209,7 @@ def meeting(meeting_id):
         json.dump(lines, f, ensure_ascii=False)
     os.replace(path + ".tmp", path)
     print(f"meeting {meeting_id}: rewrote {seconds:.0f} s of speech as {len(lines)} lines "
-          f"in {time.monotonic() - begun:.0f} s", flush=True)
+          f"in {time.monotonic() - begun:.0f} s, peak memory {peak_memory():.1f} GB", flush=True)
 
 
 def waiting(now):

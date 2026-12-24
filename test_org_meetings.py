@@ -31,9 +31,16 @@ def said(ago=5, number="m1"):
     return {"id": number, "createdDateTime": stamp(ago), "messageType": "message", "eventDetail": None}
 
 
-def chat(name="one", latest=None, organizer="ana", kind="meeting", link=True):
-    return {"id": f"19:meeting_{name}@thread.v2", "chatType": kind, "topic": name, "lastMessagePreview": latest,
+def chat(name="one", updated=20, written=None, organizer="ana", kind="meeting", link=True):
+    return {"id": f"19:meeting_{name}@thread.v2", "chatType": kind, "topic": name,
+            "createdDateTime": stamp(max(updated, 20)), "lastUpdatedDateTime": stamp(updated),
+            "lastMessagePreview": None if written is None else said(written),  # system lines never show here
             "onlineMeetingInfo": {"joinWebUrl": LINK.format(name), "organizer": {"id": organizer}} if link else None}
+
+
+def thread(name, *messages):
+    """A chat's messages, newest first."""
+    return {f"19:meeting_{name}@thread.v2": list(messages)}
 
 
 class Microsoft(n.Base):
@@ -61,6 +68,8 @@ class Microsoft(n.Base):
             if person in self.refuse:
                 return self.reply(self.refuse[person], {"error": {"message": "Missing role permissions."}})
             return self.reply(200, {"value": self.chats.get(person, [])})
+        if unquote(parts[2]) in self.refuse:
+            return self.reply(self.refuse[unquote(parts[2])], {"error": {"message": "No reading that chat."}})
         return self.reply(200, {"value": self.messages.get(unquote(parts[2]), [])})
 
 
@@ -115,41 +124,62 @@ class Meetings(unittest.TestCase):
 
     def test_joins_a_meeting_anyone_starts_once(self):
         self.connect()
-        meet_now = chat("now", event())
+        meet_now = chat("now")
         Microsoft.chats = {"ana": [meet_now], "ben": [meet_now]}  # the chat is in both people's lists
+        Microsoft.messages = thread("now", event())
         self.assertEqual(self.look(3), [LINK.format("now")])
         self.assertEqual(self.org.status()["last"]["result"], "joined")
         self.org = self.start()
         self.assertEqual(self.look(), [LINK.format("now")])  # nor again after a restart
 
-    def test_finds_the_start_behind_later_lines(self):
+    def test_finds_the_start_behind_later_lines_and_waits_while_busy(self):
         self.connect()
-        Microsoft.chats = {"ana": [chat("now", said())]}
-        Microsoft.messages = {"19:meeting_now@thread.v2": [said(), said(8, "m0"), event()]}
+        Microsoft.chats = {"ana": [chat("now")]}
+        Microsoft.messages = thread("now", said(), said(8, "m0"), event())
         self.answer = "busy"
         self.look(3)
-        self.assertEqual(sum("/messages" in a[1] for a in Microsoft.asked if a[0] == "get"), 1)
         self.answer = "joined"
         self.look(2)
         self.assertEqual(len(self.joins), 4)  # three times busy, then in
 
+    def test_a_meeting_whose_chat_is_old_is_noticed_once_something_is_written_in_it(self):
+        self.connect()
+        Microsoft.chats = {"ana": [chat("weekly", updated=90000, written=10)]}
+        Microsoft.messages = thread("weekly", said(), event())
+        self.assertEqual(self.look(), [LINK.format("weekly")])
+
     def test_leaves_other_chats_and_meetings_alone(self):
         self.connect()
         Microsoft.chats = {"ana": [
-            chat("old", event(ago=900, call="a")),
-            chat("over", event(ENDED, call="b")),
-            chat("private", event(call="c"), kind="oneOnOne", link=False),
-            chat("outsiders", event(who="stranger", call="d"), organizer="other"),
-            chat("chatter", said()),  # nobody started a call in it
-            chat("empty", None),
+            chat("quiet", updated=90000),
+            chat("longago"),
+            chat("over"),
+            chat("private", kind="oneOnOne", link=False),
+            chat("outsiders", organizer="other"),
+            chat("chatter"),  # nobody started a call in it
         ]}
-        Microsoft.messages = {"19:meeting_chatter@thread.v2": [said()]}
+        Microsoft.messages = {**thread("quiet", event(call="q")), **thread("longago", event(ago=900, call="a")),
+                              **thread("over", event(ENDED, call="b"), event(call="b")),
+                              **thread("private", event(call="c")), **thread("outsiders", event(who="stranger", call="d")),
+                              **thread("chatter", said())}
         self.assertEqual(self.look(2), [])
         self.assertIsNone(self.org.error)
 
+    def test_a_chat_that_may_not_be_read_does_not_hide_the_others(self):
+        self.connect()
+        Microsoft.chats = {"ana": [chat("theirs"), chat("now")]}
+        Microsoft.messages = thread("now", event())
+        Microsoft.refuse = {"room": 404, "19:meeting_theirs@thread.v2": 403}
+        self.assertEqual(self.look(), [LINK.format("now")])
+        self.assertIsNone(self.org.error)
+        Microsoft.chats = {"ana": [chat("theirs")]}
+        self.look()
+        self.assertEqual(self.org.error, "No reading that chat.")
+
     def test_gives_up_on_a_meeting_it_cannot_get_into(self):
         self.connect()
-        Microsoft.chats = {"ben": [chat("x", event(who="ben"), organizer="other")]}
+        Microsoft.chats = {"ben": [chat("x", organizer="other")]}
+        Microsoft.messages = thread("x", event(who="ben"))
         self.answer = "Vexa answered 500"
         self.assertEqual(len(self.look(5)), o.TRIES)
 
@@ -165,7 +195,7 @@ class Meetings(unittest.TestCase):
     def test_turning_off_forgets_everything(self):
         self.connect()
         self.org.disconnect()
-        Microsoft.chats = {"ana": [chat("now", event())]}
+        Microsoft.chats, Microsoft.messages = {"ana": [chat("now")]}, thread("now", event())
         self.assertEqual((self.look(), self.org.status(), os.path.exists(self.path)), ([], {"on": False}, False))
 
 

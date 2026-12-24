@@ -1,7 +1,8 @@
 """Join the Teams meetings anyone in your organisation starts, also unscheduled ones ("Meet now").
 
 Teams writes "Meeting started" into a meeting's chat. An app registered in your Microsoft 365 tenant looks
-through everyone's meeting chats for that line and hands the meeting's link to the notetaker.
+at everyone's most recently active meeting chats for that line and hands the meeting's link to the notetaker.
+Microsoft leaves such system lines out of a chat's preview and message feed, so the chat itself is read.
 
 The app needs the application permissions User.Read.All and Chat.Read.All, so the secret kept on the server
 could read every chat in the organisation. Nothing from the chats is stored but the name of the last meeting.
@@ -14,15 +15,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode
 
 LOGIN = "https://login.microsoftonline.com"
 GRAPH = "https://graph.microsoft.com/v1.0"
 PEOPLE = "/users?$select=id,userType,accountEnabled&$top=999"
-CHATS = "/users/{}/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime%20desc&$top=10"
+CHATS = "/users/{}/chats?$top=20&$expand=lastMessagePreview"  # comes back with recently active chats first
 EVERY = 10  # seconds, at least, from one look at everyone to the next
-PACE = 0.25  # seconds between two people; Teams allows an app 20 requests a second
+PACE = 0.1  # seconds each reader waits between two people; Teams allows an app 20 requests a second
+READERS = 4
 PEOPLE_FOR = 3600  # seconds a list of the organisation's people is good for
 FRESH = 600  # a meeting that started longer ago than this is not joined
 TRIES = 3  # attempts to send the notetaker to one meeting
@@ -86,7 +89,7 @@ class OrgMeetings:
     def __init__(self, path, join, pace=PACE):
         """join(link) answers "joined", "already" (it is in that meeting), "busy" or what went wrong."""
         self.path, self.join, self.pace, self.lock = path, join, pace, threading.Lock()
-        self.tries, self.behind = {}, {}  # call -> failed attempts; chat -> (newest line, call event behind it)
+        self.tries = {}  # meeting -> failed attempts
         self._forget()
         try:
             with open(path, encoding="utf-8") as f:
@@ -150,14 +153,17 @@ class OrgMeetings:
             if os.path.exists(self.path):
                 os.remove(self.path)
 
-    def _get(self, path):
+    def _token(self):
         if not self.access or time.time() > self.expires - 60:
             tokens = request(f"{LOGIN}/{self.saved['tenant']}/oauth2/v2.0/token",
                              {"client_id": self.saved["client"], "client_secret": self.saved["secret"],
                               "grant_type": "client_credentials", "scope": "https://graph.microsoft.com/.default"})
             self.access, self.expires = tokens["access_token"], time.time() + tokens.get("expires_in", 0)
+        return self.access
+
+    def _get(self, path):
         try:
-            return request(path if path.startswith("http") else GRAPH + path, token=self.access)
+            return request(path if path.startswith("http") else GRAPH + path, token=self._token())
         except Refused as e:
             if e.status == 401:
                 self.access = None
@@ -175,35 +181,27 @@ class OrgMeetings:
             self.people, self.listed = found, now
         return self.people
 
-    def _event(self, chat, latest):
-        """The chat's last call event. Inviting people or typing puts newer lines in front of it."""
-        event = call_event(latest)
-        if event:
-            return event
-        line, event = self.behind.get(chat, (None, None))
-        if line != latest.get("id"):
-            messages = self._get(f"/chats/{quote(chat, safe='')}/messages?$top=20").get("value", [])
-            event = next(filter(None, map(call_event, messages)), None)
-            self.behind[chat] = (latest.get("id"), event)
-        return event
-
     def _consider(self, chat, ours, now):
-        """Send the notetaker to this chat's meeting if one of our people's has just started."""
+        """Send the notetaker to this chat's meeting if one of our people's has just started.
+
+        Returns whether the chat's messages had to be read.
+        """
         meeting = chat.get("onlineMeetingInfo") or {}
-        latest = chat.get("lastMessagePreview") or {}
-        if (chat.get("chatType") != "meeting" or not meeting.get("joinWebUrl")
-                or now - seconds(latest.get("createdDateTime")) > FRESH):
-            return
-        event = self._event(chat["id"], latest)
+        active = max(seconds(chat.get("createdDateTime")), seconds(chat.get("lastUpdatedDateTime")),
+                     seconds((chat.get("lastMessagePreview") or {}).get("createdDateTime")))
+        if chat.get("chatType") != "meeting" or not meeting.get("joinWebUrl") or now - active > FRESH:
+            return False
+        messages = self._get(f"/chats/{quote(chat['id'], safe='')}/messages?$top=30").get("value", [])  # newest first
+        event = next(filter(None, map(call_event, messages)), None)
         if not event:
-            return
+            return True
         kind, call, starter, at = event
         organizer = (meeting.get("organizer") or {}).get("id")
         if kind != "started" or now - at > FRESH or not ours & {starter, organizer}:
-            return
+            return True
         call = call or f"{chat['id']} {int(at)}"
         if call in self.saved["done"] or self.tries.get(call, 0) >= TRIES:
-            return
+            return True
         result = self.join(meeting["joinWebUrl"])
         self.last = {"time": iso(at), "title": chat.get("topic") or "Meeting", "result": result}
         if result in ("joined", "already"):
@@ -213,31 +211,50 @@ class OrgMeetings:
         elif result != "busy":
             print(f"org meetings: one started, not joined: {result}", flush=True)
             self.tries[call] = self.tries.get(call, 0) + 1
+        return True
+
+    def _chats(self, person):
+        """One person's latest chats, or what Microsoft said instead."""
+        time.sleep(self.pace)
+        try:
+            return self._get(CHATS.format(person)).get("value", [])
+        except Refused as e:
+            return e
 
     def check(self, now=None):
         """One look through everyone's chats."""
         now = now or time.time()
-        saved = self.saved
-        with self.lock:
-            people = self._people(now) if self.on() else []
-        ours, looked, refused = set(people), set(), []
-        for person in people:
-            with self.lock:  # one person at a time, so that Disconnect does not wait for everyone
-                if self.saved is not saved:
-                    return
-                try:
-                    chats = self._get(CHATS.format(person)).get("value", [])
-                    for chat in chats:
-                        if chat.get("id") not in looked:  # a meeting's chat is in each member's list
-                            looked.add(chat.get("id"))
-                            self._consider(chat, ours, now)
-                except Refused as e:
-                    if e.status not in (403, 404):  # that is an account without Teams
-                        raise
-                    refused.append(e)
-            time.sleep(self.pace)
-        if people and len(refused) == len(people):
-            raise refused[-1]
+        with self.lock:  # not held while reading, so that Turn off does not wait for everyone
+            if not self.on():
+                return
+            saved, people = self.saved, self._people(now)
+            self._token()
+        with ThreadPoolExecutor(READERS) as readers:
+            lists = list(readers.map(self._chats, people))
+        ours, looked, without, unread, read = set(people), set(), [], [], False
+        for chats in lists:
+            if isinstance(chats, Refused):
+                if chats.status not in (403, 404):  # that is an account without Teams
+                    raise chats
+                without.append(chats)
+                continue
+            for chat in chats:
+                if chat.get("id") in looked:  # a meeting's chat is in each member's list
+                    continue
+                looked.add(chat.get("id"))
+                with self.lock:
+                    if self.saved is not saved:  # turned off meanwhile
+                        return
+                    try:
+                        read = self._consider(chat, ours, now) or read
+                    except Refused as e:
+                        if e.status not in (403, 404):
+                            raise
+                        unread.append(e)  # one chat that may not be read must not hide the others
+        if people and len(without) == len(people):
+            raise without[-1]
+        if unread and not read:
+            raise unread[-1]
 
     def tick(self, now=None):
         """check(), keeping what went wrong for the page."""

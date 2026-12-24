@@ -10,10 +10,11 @@
 | `notetaker` | `notetaker.py` | The notetaker page (port 18500), the pause relay (port 18501) and the sending to Cortex |
 | `cortex-api` | `cortex/`, text only | Cortex's API and web page (server port 18600) |
 | `cortex-worker` | same image | Processes queued communications |
+| `cortex-graph` | same image | Polls Microsoft Graph, when switched on |
 
-The last two exist only with `COMPOSE_PROFILES=cortex`. All are in `deploy/compose.yaml`. `cortex/compose.yaml` is a
-separate setup for running Cortex on its own, with a speech worker and optional Graph polling; the server does not use
-it.
+`cortex-api` and `cortex-worker` exist only with `cortex` in `COMPOSE_PROFILES`, `cortex-graph` only with
+`cortex,graph`. All are in `deploy/compose.yaml`. `cortex/compose.yaml` is a separate setup for running Cortex on its
+own, with a speech worker and optional Graph polling; the server does not use it.
 
 ## Data flow
 
@@ -26,6 +27,10 @@ it.
 5. Cortex saves the text and queues a job. The worker splits it into timed segments, suggests candidate links, and, only
    if a language model is configured, adds a summary, translations and proposed commitments. A person confirms links and
    commitments.
+
+With Graph switched on, `cortex-graph` also asks Microsoft 365 every 15 minutes for what approved users' meetings left
+behind and stores it the same way as step 5 takes it over. It connects out to `login.microsoftonline.com` and
+`graph.microsoft.com` only, and nothing connects to it.
 
 ## What is stored where
 
@@ -52,6 +57,8 @@ beside them.
 - Meeting text, mail and model output are untrusted. The web pages insert them as text, never as HTML, and Cortex sends
   headers that allow scripts only from itself.
 - The language model address is trusted: transcripts are sent to it. Keep it local.
+- The Microsoft credentials are given only to `cortex-graph`. Some of its permissions reach the whole tenant; the code
+  alone limits them to approved users.
 - The deploy key can only run the deploy script, but that script runs what is on `main`.
 
 ## Failure behaviour
@@ -62,6 +69,7 @@ beside them.
 | Cortex rejects a meeting (other 4xx) | It is marked "Refused by Cortex" and not tried again. |
 | Cortex does not build or start during a deploy | The notetaker is deployed; the run is marked failed. |
 | A Cortex test fails in CI | Nothing is deployed, the notetaker included. |
+| Microsoft refuses or throttles a Graph request | The error code is shown in Sync health and the next run tries again. The deploy does not notice. |
 | The worker dies during a job | Its lease runs out after up to 2 minutes and the job is queued again. After 3 attempts it is marked failed; **Retry** starts over. |
 | No speech recognition, or a configured language model that cannot be reached | The job is marked failed; **Retry** starts it again. With no language model configured, the record is stored without analysis. |
 | The notetaker restarts | A pause stays in force. Sending continues from its record on disk. |

@@ -1,6 +1,8 @@
 """Opt-in Microsoft Graph polling. Does not join or initiate recording."""
 
 import os
+import re
+import sys
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -9,9 +11,12 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from . import store
+from . import speech, store
 
 BASE = "https://graph.microsoft.com/v1.0"
+# What a transcript is asked for as when the tenant does not allow speaker names.
+UNATTRIBUTED = "application/vnd.microsoft.graph.transcript+text"
+CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,79}")
 
 
 def iso(t):
@@ -30,11 +35,36 @@ def approved():
     return sorted({guid(s.strip()) for s in os.getenv("GRAPH_APPROVED_USER_IDS", "").split(",") if s.strip()})
 
 
+def approved_mailboxes():
+    return {guid(x.strip()) for x in os.getenv("GRAPH_APPROVED_MAILBOX_IDS", "").split(",") if x.strip()}
+
+
+def window():
+    """The start and end of the lookback period, as Graph writes times."""
+    end = datetime.now(UTC)
+    days = min(29, max(1, int(os.getenv("GRAPH_LOOKBACK_DAYS", "7"))))
+    return iso(end - timedelta(days=days)), iso(end)
+
+
+def transcripts_path(user, start, end, adhoc=False):
+    if adhoc:  # the documented form has no quotes around the user id
+        return f"/users/{user}/adhocCalls/getAllTranscripts(userId={user},startDateTime={start},endDateTime={end})"
+    return f"/users/{user}/onlineMeetings/getAllTranscripts(meetingOrganizerUserId='{user}',startDateTime={start},endDateTime={end})"
+
+
+def recordings_path(user, start, end):
+    return f"/users/{user}/onlineMeetings/getAllRecordings(meetingOrganizerUserId='{user}',startDateTime={start},endDateTime={end})"
+
+
+def calls_filter(user, start, end):
+    return f"participants_v2/any(p:p/id eq '{user}') and startDateTime ge {start} and startDateTime lt {end}"
+
+
 class Graph:
-    def __init__(self):
+    def __init__(self, transport=None):
         tenant = guid(os.environ["GRAPH_TENANT_ID"])
         client = guid(os.environ["GRAPH_CLIENT_ID"])
-        self.http = httpx.Client(timeout=90, follow_redirects=False)
+        self.http = httpx.Client(timeout=90, follow_redirects=False, transport=transport)
         r = self.http.post(
             f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
             data={
@@ -89,9 +119,24 @@ def log(scope, status, detail):
         c.execute("INSERT INTO sync_runs(at,scope,status,detail) VALUES(?,?,?,?)", (store.now(), scope, status, detail))
 
 
+def error_codes(response):
+    """Graph's or Entra's error identifiers. Never the message, which can quote names or content."""
+    try:
+        body = response.json()
+        error = body["error"]
+        if isinstance(error, str):  # the sign-in endpoint
+            found = re.search(r"AADSTS\d+", str(body.get("error_description")))
+            codes = [error, found.group() if found else None]
+        else:
+            codes = [error.get("code"), (error.get("innerError") or {}).get("code")]
+    except Exception:  # noqa: BLE001 - no body, or not the documented shape
+        return []
+    return [c for c in dict.fromkeys(codes) if isinstance(c, str) and CODE.fullmatch(c)]
+
+
 def safe_error(e):
     if isinstance(e, httpx.HTTPStatusError):
-        return f"HTTP {e.response.status_code}"
+        return " ".join([f"HTTP {e.response.status_code}", *error_codes(e.response)])
     return type(e).__name__
 
 
@@ -100,16 +145,24 @@ def existing(source, ext):
     return store.known(source, ext)
 
 
+def transcript(g, url):
+    """The transcript, and whether it names the speakers."""
+    try:
+        return g.get(url, accept="text/vtt"), True
+    except httpx.HTTPStatusError as e:
+        if "SpeakerAttributionNotAllowed" not in error_codes(e.response):
+            raise
+    # The tenant allows the text only without speaker names, and Graph documents this second request for it.
+    return g.get(url, accept=UNATTRIBUTED), False
+
+
 def sync_artifacts(g, user, start, end, adhoc=False):
     scope = "adhoc" if adhoc else "meetings"
     source = "graph_adhoc_transcript" if adhoc else "graph_meeting_transcript"
-    path = (
-        f"/users/{user}/adhocCalls/getAllTranscripts(userId='{user}',startDateTime={start},endDateTime={end})"
-        if adhoc
-        else f"/users/{user}/onlineMeetings/getAllTranscripts(meetingOrganizerUserId='{user}',startDateTime={start},endDateTime={end})"
-    )
+    path = transcripts_path(user, start, end, adhoc)
     count = 0
     errors = 0
+    unnamed = 0
     for t in g.pages(path):
         try:
             ext = t["id"]
@@ -127,17 +180,18 @@ def sync_artifacts(g, user, start, end, adhoc=False):
                     roster = [attendees.get("organizer") or {}] + (attendees.get("attendees") or [])
                     # Invitation roster only; not evidence of actual participation.
                     people = [
-                        str(p.get("upn") or (p.get("identity") or {}).get("user", {}).get("displayName") or "")
+                        str(p.get("upn") or ((p.get("identity") or {}).get("user") or {}).get("displayName") or "")
                         for p in roster
                     ]
                     people = [p for p in people if p]
                 except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
                     log(scope, "metadata_error", safe_error(e))
-            response = g.get(t["transcriptContentUrl"], accept="text/vtt")
+            response, named = transcript(g, t["transcriptContentUrl"])
             if len(response.content) > 10 * 1024 * 1024:
                 raise ValueError("Transcript size cap")
             text = response.content.decode("utf-8-sig")
-            if not text.lstrip().startswith("WEBVTT"):
+            # Without speaker names the documented body starts at the first time, with no WEBVTT line.
+            if not (text.lstrip().startswith("WEBVTT") or (not named and speech.CUE.match(text.lstrip()))):
                 raise ValueError("Unexpected transcript format")
             cid, created = store.ingest(
                 source=source,
@@ -153,6 +207,7 @@ def sync_artifacts(g, user, start, end, adhoc=False):
             if cid is None:  # deleted while downloading
                 continue
             count += int(created)
+            unnamed += int(created and not named)
             # Preserve provider artifact identifiers, not raw Graph payloads or join URLs.
             with store.db() as c:
                 c.execute(
@@ -162,11 +217,14 @@ def sync_artifacts(g, user, start, end, adhoc=False):
         except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
             errors += 1
             log(scope, "artifact_error", safe_error(e))
-    log(scope, "partial" if errors else "ok", f"{count} imported; {errors} errors")
+    detail = f"{count} imported; {errors} errors"
+    if unnamed:
+        detail += f"; {unnamed} without speaker names (speaker attribution is off in the tenant)"
+    log(scope, "partial" if errors else "ok", detail)
 
 
 def sync_recordings(g, user, start, end):
-    path = f"/users/{user}/onlineMeetings/getAllRecordings(meetingOrganizerUserId='{user}',startDateTime={start},endDateTime={end})"
+    path = recordings_path(user, start, end)
     count = 0
     errors = 0
     for t in g.pages(path):
@@ -177,7 +235,9 @@ def sync_recordings(g, user, start, end):
                 continue
             url = g.url(t["recordingContentUrl"])
             with g.http.stream("GET", url, headers={"Authorization": "Bearer " + g.token}, timeout=120) as r:
-                r.raise_for_status()
+                if not r.is_success:
+                    r.read()  # so that the error code can be logged
+                    r.raise_for_status()
                 staged = store.stage(r.iter_bytes(), store.upload_limit())
             cid, new = store.ingest(
                 source="graph_meeting_recording",
@@ -206,7 +266,7 @@ def sync_recordings(g, user, start, end):
 
 def sync_calls(g, user, start, end):
     # The server-side participant filter limits ingestion to the approved cohort.
-    filt = f"participants_v2/any(p:p/id eq '{user}') and startDateTime ge {start} and startDateTime lt {end}"
+    filt = calls_filter(user, start, end)
     count = 0
     for r in g.pages("/communications/callRecords", {"$filter": filt}):
         with store.db() as c:
@@ -299,9 +359,7 @@ def run_once(g=None):
     users = approved()
     if not users:
         raise RuntimeError("No approved Graph users")
-    end = datetime.now(UTC)
-    start = iso(end - timedelta(days=min(29, max(1, int(os.getenv("GRAPH_LOOKBACK_DAYS", "7"))))))
-    end = iso(end)
+    start, end = window()
     own = g is None
     g = g or Graph()
     try:
@@ -313,9 +371,7 @@ def run_once(g=None):
                 actions.append(("call_records", partial(sync_calls, g, user, start, end)))
             if flag("GRAPH_ADHOC"):
                 actions.append(("adhoc", partial(sync_artifacts, g, user, start, end, True)))
-            if flag("GRAPH_EMAIL") and user in [
-                guid(x.strip()) for x in os.getenv("GRAPH_APPROVED_MAILBOX_IDS", "").split(",") if x.strip()
-            ]:
+            if flag("GRAPH_EMAIL") and user in approved_mailboxes():
                 actions.append(("mail", partial(sync_mail, g, user, start)))
             for scope, action in actions:
                 try:
@@ -327,23 +383,232 @@ def run_once(g=None):
             g.close()
 
 
-def main():
+# The preflight: python -m cortex.graph --check
+
+# What each feature needs in Entra or the tenant, named when Graph refuses.
+NEEDS = {
+    "meeting transcripts": "OnlineMeetingTranscript.Read.All with admin consent, or the Teams application access policy",
+    "meeting details": "OnlineMeetings.Read.All with admin consent, or the Teams application access policy",
+    "recordings": "OnlineMeetingRecording.Read.All with admin consent, or the Teams application access policy",
+    "call records": "CallRecords.Read.All with admin consent",
+    "ad hoc call transcripts": "CallTranscripts.Read.All with admin consent",
+    "mail": "Mail.Read, granted to this app for this mailbox in Exchange",
+}
+FLAGS = ("GRAPH_ENABLED", "GRAPH_AUTHORIZED_POLICY", "GRAPH_MEETING_DETAILS", "GRAPH_RECORDINGS")
+FLAGS += ("GRAPH_CALL_RECORDS", "GRAPH_ADHOC", "GRAPH_EMAIL")
+
+
+def is_guid(value):
+    try:
+        guid(value)
+    except ValueError:
+        return False
+    return True
+
+
+def settings_problems():
+    """What is missing or malformed, by name. Values are not repeated: one could be a secret or an address."""
+    problems = []
+    for name in ("GRAPH_TENANT_ID", "GRAPH_CLIENT_ID"):
+        value = os.getenv(name, "").strip()
+        if not is_guid(value):
+            problems.append(f"{name} is {'not a GUID' if value else 'missing'}")
+    secret = os.getenv("GRAPH_CLIENT_SECRET", "")
+    if not secret:
+        problems.append("GRAPH_CLIENT_SECRET is missing")
+    elif secret != secret.strip() or is_guid(secret):
+        problems.append("GRAPH_CLIENT_SECRET has spaces around it or is the secret's ID; copy the secret's Value")
+    for name in ("GRAPH_APPROVED_USER_IDS", "GRAPH_APPROVED_MAILBOX_IDS"):
+        for i, item in enumerate((x.strip() for x in os.getenv(name, "").split(",") if x.strip()), 1):
+            if not is_guid(item):
+                problems.append(f"{name}: entry {i} is not a user object ID (a GUID, not an email address)")
+    if not os.getenv("GRAPH_APPROVED_USER_IDS", "").strip(" ,"):
+        problems.append("GRAPH_APPROVED_USER_IDS is missing")
+    for name in FLAGS:
+        if os.getenv(name, "").lower() not in ("", "true", "false"):
+            problems.append(f"{name} must be true or false")
+    for name in ("GRAPH_LOOKBACK_DAYS", "GRAPH_POLL_SECONDS"):
+        if name in os.environ and not os.environ[name].strip().isdigit():
+            problems.append(f"{name} must be a whole number")
+    if not problems:
+        users, mailboxes = set(approved()), approved_mailboxes()
+        if mailboxes - users:
+            problems.append("GRAPH_APPROVED_MAILBOX_IDS has an ID that is not in GRAPH_APPROVED_USER_IDS")
+        if flag("GRAPH_EMAIL") and not mailboxes:
+            problems.append("GRAPH_EMAIL is true but GRAPH_APPROVED_MAILBOX_IDS is empty")
+    return problems
+
+
+def refusal(feature, e):
+    """One line for a request that did not work."""
+    what = safe_error(e)
+    if not isinstance(e, httpx.HTTPStatusError):
+        return f"failed ({what})"
+    status = e.response.status_code
+    if 300 <= status < 400:
+        return f"failed ({what}): the download redirects elsewhere, which Cortex does not follow"
+    if status not in (401, 403):
+        return f"failed ({what})"
+    if "GraphAccessToTranscriptsDisabled" in error_codes(e.response):
+        missing = "Graph access to transcripts is turned off in the Teams admin center"
+    elif "application access policy" in e.response.text.lower():
+        missing = "no Teams application access policy covers this user"
+    else:
+        missing = "most likely missing: " + NEEDS[feature]
+    return f"not permitted ({what}): {missing}"
+
+
+def first(g, path, params=None):
+    return (g.get(path, params).json().get("value") or [None])[0]
+
+
+def try_download(g, url, accept):
+    """Ask for a file and look at the answer's status only; the content is not read."""
+    headers = {"Authorization": "Bearer " + g.token, "Accept": accept}
+    with g.http.stream("GET", g.url(url), headers=headers) as r:
+        if not r.is_success:
+            r.read()
+            r.raise_for_status()
+
+
+def check_user(g, user, start, end, report):
+    """One smallest request per enabled feature for one approved user."""
+    nothing = "works (listing is allowed; there is nothing in the lookback period, so downloading was not tested)"
+    meeting = None
+
+    def transcripts(adhoc):
+        nonlocal meeting
+        # $top is documented for the meeting list, not for the ad hoc one.
+        item = first(g, transcripts_path(user, start, end, adhoc), None if adhoc else {"$top": 1})
+        if not item:
+            return nothing
+        if not adhoc:
+            meeting = item.get("meetingId")
+        try:
+            try_download(g, item["transcriptContentUrl"], "text/vtt")
+        except httpx.HTTPStatusError as e:
+            if "SpeakerAttributionNotAllowed" not in error_codes(e.response):
+                raise
+            try_download(g, item["transcriptContentUrl"], UNATTRIBUTED)
+            return "works, without speaker names (speaker attribution is off in the Teams admin center)"
+        return "works"
+
+    def details():
+        if not meeting:
+            return "not tested (needs a meeting with a transcript in the lookback period)"
+        g.get(f"/users/{user}/onlineMeetings/{quote(meeting, safe='')}")
+        return "works"
+
+    def recordings():
+        item = first(g, recordings_path(user, start, end), {"$top": 1})
+        if not item:
+            return nothing
+        try_download(g, item["recordingContentUrl"], "*/*")
+        return "works"
+
+    def calls():
+        found = first(g, "/communications/callRecords", {"$filter": calls_filter(user, start, end)})
+        return "works" if found else "works (no call records in the lookback period)"
+
+    def mail():
+        params = {"$filter": f"lastModifiedDateTime ge {start}", "$select": "id", "$top": 1}
+        first(g, f"/users/{user}/messages", params)
+        return "works"
+
+    mail_off = None
+    if not flag("GRAPH_EMAIL"):
+        mail_off = "turned off (GRAPH_EMAIL)"
+    elif user not in approved_mailboxes():
+        mail_off = "turned off (not in GRAPH_APPROVED_MAILBOX_IDS)"
+    features = [
+        ("meeting transcripts", None, partial(transcripts, False)),
+        ("meeting details", "GRAPH_MEETING_DETAILS", details),
+        ("recordings", "GRAPH_RECORDINGS", recordings),
+        ("call records", "GRAPH_CALL_RECORDS", calls),
+        ("ad hoc call transcripts", "GRAPH_ADHOC", partial(transcripts, True)),
+        ("mail", "GRAPH_EMAIL", mail),
+    ]
+    ok = True
+    for feature, switch, probe in features:
+        if feature == "mail" and mail_off:
+            result = mail_off
+        elif switch and not flag(switch):
+            result = f"turned off ({switch})"
+        else:
+            try:
+                result = probe()
+            except Exception as e:  # noqa: BLE001 - reported; the other checks carry on
+                result = refusal(feature, e)
+                ok = False
+        report(f"user {user}: {feature}: {result}")
+    return ok
+
+
+def check(transport=None, report=print):
+    """Read-only preflight: imports and stores nothing, and prints no token, title, name or content.
+
+    It works while syncing is off, so that access can be tested before syncing is allowed. Returns the exit status.
+    """
+    problems = settings_problems()
+    ok = not problems
+    for problem in problems:
+        report("settings: " + problem)
+    if ok:
+        report("settings: works")
+        try:
+            g = Graph(transport)
+        except Exception as e:  # noqa: BLE001 - reported
+            report(f"sign-in: failed ({safe_error(e)}): check the tenant ID, client ID and client secret")
+            ok = False
+        else:
+            report("sign-in: works")
+            try:
+                start, end = window()
+                for user in approved():
+                    ok = check_user(g, user, start, end, report) and ok
+            finally:
+                g.close()
+    if flag("GRAPH_ENABLED") and flag("GRAPH_AUTHORIZED_POLICY"):
+        report("syncing: on")
+    else:
+        report("syncing: still off (GRAPH_ENABLED and GRAPH_AUTHORIZED_POLICY are not both true)")
+    return 0 if ok else 1
+
+
+def last_run():
+    with store.db() as c:
+        return c.execute("SELECT coalesce(max(id),0) FROM sync_runs").fetchone()[0]
+
+
+def main(argv=None):
     import argparse
 
     p = argparse.ArgumentParser()
-    p.add_argument("--once", action="store_true")
-    args = p.parse_args()
+    p.add_argument("--once", action="store_true", help="sync once, print the outcome and stop")
+    p.add_argument("--check", action="store_true", help="test settings and access; import and store nothing")
+    args = p.parse_args(argv)
+    if args.check:
+        sys.exit(check())
     store.init()
     if not flag("GRAPH_ENABLED"):
-        print("Graph disabled")
+        print("Graph disabled", flush=True)
+        # A service that stops is started again at once, so stay up and do nothing.
+        while not args.once:
+            time.sleep(3600)
         return
     while True:
+        before = last_run()
         try:
             run_once()
         except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
-            log("graph", "error", safe_error(e))
-            print("Graph sync failed:", safe_error(e), flush=True)
+            # A RuntimeError here is one of run_once's own messages, which name the setting at fault.
+            why = str(e) if type(e) is RuntimeError else safe_error(e)
+            log("graph", "error", why)
+            print("Graph sync failed:", why, flush=True)
         if args.once:
+            with store.db() as c:
+                for row in c.execute("SELECT scope,status,detail FROM sync_runs WHERE id>? ORDER BY id", (before,)):
+                    print(f"{row['scope']}: {row['status']}: {row['detail']}")
             return
         time.sleep(max(60, int(os.getenv("GRAPH_POLL_SECONDS", "900"))))
 

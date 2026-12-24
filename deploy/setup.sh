@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run on the server. Safe to run again: existing secrets are kept.
-# Exits 75 when the notetaker is set up but Cortex, switched on in .env, could not be.
+# Exits 75 when the notetaker is set up but Cortex or its Graph poller, switched on in .env, could not be.
 set -eu
 cd "$(dirname "$0")"
 umask 077
@@ -72,23 +72,36 @@ docker compose up -d notetaker
 
 # Cortex comes last, so that nothing wrong with it can stop the notetaker from being set up.
 cortex=ok
-if docker compose config --services | grep -qx cortex-api; then
+services=$(docker compose config --services)
+on() { printf '%s\n' "$services" | grep -qx "$1"; }
+if on cortex-api; then
   for k in CORTEX_ADMIN_TOKEN CORTEX_INGEST_TOKEN; do
     grep -q "^$k=." .env && continue
     sed -i "/^$k=$/d" .env
     echo "$k=$(openssl rand -hex 32)" >> .env
   done
   docker compose up -d notetaker  # it is given the token made just now
+  graph=
+  if on cortex-graph; then
+    graph=cortex-graph
+  else  # switched off: remove its container, if there is one
+    docker compose --profile graph rm --stop --force cortex-graph ||
+      echo "could not remove the Graph container" >&2
+  fi
   if [ ! -f ../cortex/Dockerfile ]; then
     echo "Cortex is switched on, but its code is not here yet. The next deploy brings it."
-  elif ! { timeout 900 docker compose build cortex-api && docker compose up -d cortex-api cortex-worker; }; then
+  elif ! { timeout 900 docker compose build cortex-api && docker compose up -d cortex-api cortex-worker $graph; }; then
     echo "CORTEX FAILED to build or start. The notetaker is not affected." >&2
     cortex=failed
   fi
 else
   # Switched off: remove its containers, if there are any. The data volume stays.
-  docker compose --profile cortex rm --stop --force cortex-api cortex-worker ||
+  docker compose --profile cortex --profile graph rm --stop --force cortex-api cortex-worker cortex-graph ||
     echo "could not remove the Cortex containers" >&2
+  if on cortex-graph; then
+    echo "The graph profile needs Cortex: set COMPOSE_PROFILES=cortex,graph. The notetaker is not affected." >&2
+    cortex=failed
+  fi
 fi
 
 docker compose ps --format '{{.Service}}: {{.Status}}'

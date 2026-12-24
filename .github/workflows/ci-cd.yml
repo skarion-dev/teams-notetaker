@@ -30,6 +30,7 @@ jobs:
           for f in deploy/*.sh; do sh -n "$f"; done
           docker compose -f deploy/compose.yaml config --quiet
           docker compose -f deploy/compose.yaml --profile cortex config --quiet
+          docker compose -f deploy/compose.yaml --profile cortex --profile graph config --quiet
 
   cortex:
     runs-on: ubuntu-latest

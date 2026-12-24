@@ -3,6 +3,9 @@ import os
 import re
 from functools import lru_cache
 
+# The first line of a Teams transcript without speaker names, which has no WEBVTT line.
+CUE = re.compile(r"(\d+:\d\d:\d\d\.\d+)[ \t]+-->[ \t]+(\d+:\d\d:\d\d\.\d+)[ \t]*(?=\n|$)")
+
 
 class Unavailable(RuntimeError):
     """This worker cannot do speech recognition. The message is safe to show."""
@@ -39,7 +42,18 @@ def parse(text):
         )
 
     text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    if text.startswith("WEBVTT"):
+    if CUE.match(text.lstrip()):
+        # Times on their own lines, each followed by what was said, with or without blank lines between.
+        cues = []
+        for line in text.split("\n"):
+            if found := CUE.match(line.strip()):
+                cues.append((found, []))
+            elif line.strip():
+                cues[-1][1].append(line.strip())
+        for found, lines in cues:
+            if lines:
+                add(timestamp(found[1]), timestamp(found[2]), "Unknown", " ".join(lines), True)
+    elif text.startswith("WEBVTT"):
         for block in re.split(r"\n[ \t]*\n", text):
             lines = block.strip("\n").split("\n")
             if re.match(r"(NOTE|STYLE|REGION)(\s|$)", lines[0]):

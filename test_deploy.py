@@ -64,19 +64,23 @@ main; exit
 STUBS = {
     "docker": '''#!/bin/sh
 echo "${*}" | sed "s/^compose //" >> "$HOME/docker.log"
-on() { grep -q '^COMPOSE_PROFILES=cortex$' .env; }
+profile() { grep -Eq "^COMPOSE_PROFILES=([a-z]+,)*$1(,[a-z]+)*\\$" .env; }
+on() { profile cortex; }
 args="$*"
 case "${args#compose }" in
   *"exec -T notetaker"*) echo "$STATE" ;;
   *"exec -T vexa"*) cat >/dev/null ;;
-  "config --services") echo notetaker; if on; then echo cortex-api; echo cortex-worker; fi ;;
+  "config --services") echo notetaker; if on; then echo cortex-api; echo cortex-worker; fi
+    if profile graph; then echo cortex-graph; fi ;;
   "build cortex-api") [ "$CORTEX" != no-build ] ;;
   "ps -a"*) echo "notetaker $SERVICE"
-    if on; then echo "cortex-api $([ "$CORTEX" = crashes ] && echo restarting || echo running)"; fi ;;
+    if on; then echo "cortex-api $([ "$CORTEX" = crashes ] && echo restarting || echo running)"
+      if profile graph; then echo "cortex-graph $([ "$CORTEX" = graph-crashes ] && echo restarting || echo running)"; fi
+    fi ;;
 esac
 ''',
     "curl": '''#!/bin/sh
-case "$*" in *18600*) [ "$CORTEX" = ok ] ;; *) printf 401 ;; esac
+case "$*" in *18600*) [ "$CORTEX" = ok ] || [ "$CORTEX" = graph-crashes ] ;; *) printf 401 ;; esac
 ''',
     "sleep": "#!/bin/sh\n",
 }
@@ -98,6 +102,16 @@ REAL = {"notetaker.py": "new", "deploy/compose.yaml": "new", "deploy/setup.sh": 
         "deploy/ci-deploy.sh": SCRIPT.read_text(), "cortex/Dockerfile": "FROM x", "cortex/cortex/api.py": "new"}
 ENV = "VEXA_API_KEY=k\nSECRET=kept"
 ON = ENV + "\nCOMPOSE_PROFILES=cortex\nCORTEX_NOTICE=confirmed"
+GRAPH_ON = ON.replace("PROFILES=cortex", "PROFILES=cortex,graph")
+REMOVE_ALL = "--profile cortex --profile graph rm --stop --force cortex-api cortex-worker cortex-graph"
+REMOVE_GRAPH = "--profile graph rm --stop --force cortex-graph"
+
+
+def compose_services():
+    """deploy/compose.yaml as {service: text of its block}, without needing a YAML library."""
+    text = (HERE / "deploy" / "compose.yaml").read_text().split("\nservices:\n")[1].split("\nvolumes:")[0]
+    parts = re.split(r"(?m)^  ([a-z-]+):$", text)
+    return dict(zip(parts[1::2], parts[2::2]))
 
 
 class Deploy(unittest.TestCase):
@@ -161,8 +175,7 @@ class Deploy(unittest.TestCase):
         result = self.deploy(REAL)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.env_file(), ENV + "\nINTERNAL_API_SECRET=s\n")
-        self.assertEqual([x for x in self.docker() if "cortex-" in x],
-                         ["--profile cortex rm --stop --force cortex-api cortex-worker"])
+        self.assertEqual([x for x in self.docker() if "cortex-" in x], [REMOVE_ALL])
 
     def test_with_cortex_on_makes_its_tokens_quietly_and_starts_it(self):
         self.env_file(ON + "\nCORTEX_INGEST_TOKEN=")
@@ -175,6 +188,7 @@ class Deploy(unittest.TestCase):
             self.assertEqual([len(t) for t in token], [64], name)
             self.assertNotIn(token[0].encode(), result.stdout + result.stderr)
         self.assertIn("up -d cortex-api cortex-worker", self.docker())
+        self.assertIn(REMOVE_GRAPH, self.docker())
         self.assertEqual((self.root / "cortex" / "cortex" / "api.py").read_text(), "new")
         self.deploy(REAL)
         self.assertEqual(self.env_file(), env)
@@ -189,6 +203,66 @@ class Deploy(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn(b"Cortex FAILED", result.stderr)
                 self.assert_notetaker_updated()
+
+    def test_graph_is_started_with_cortex_and_removed_when_switched_off(self):
+        self.env_file(GRAPH_ON)
+        result = self.deploy(REAL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("up -d cortex-api cortex-worker cortex-graph", self.docker())
+        self.assertNotIn(REMOVE_GRAPH, self.docker())
+        (self.home / "docker.log").unlink()
+        self.env_file(self.env_file().replace("cortex,graph", "cortex"))
+        self.assertEqual(self.deploy(REAL).returncode, 0)
+        self.assertIn(REMOVE_GRAPH, self.docker())
+        self.assertIn("up -d cortex-api cortex-worker", self.docker())
+
+    def test_a_graph_poller_that_fails_leaves_the_notetaker_updated_and_the_run_red(self):
+        self.env_file(GRAPH_ON)
+        result = self.deploy(REAL, cortex="graph-crashes")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"cortex-graph restarting", result.stdout)
+        self.assertIn(b"Cortex FAILED", result.stderr)
+        self.assert_notetaker_updated()
+
+    def test_graph_without_cortex_is_not_started_and_the_run_is_red(self):
+        self.env_file(ENV + "\nCOMPOSE_PROFILES=graph")
+        result = self.deploy(REAL)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"graph profile needs Cortex", result.stderr)
+        self.assertIn(REMOVE_ALL, self.docker())
+        self.assertNotIn("cortex-graph", " ".join(x for x in self.docker() if x.startswith("up ")))
+        self.assert_notetaker_updated()
+
+    def test_the_script_already_on_the_server_copes_with_graph(self):
+        """The first deploy of the Graph poller runs the previous ci-deploy.sh, which differs only in the logs line."""
+        previous, count = re.subn(
+            r"(?m)^ +# These logs are public.*\n +docker compose --profile cortex --profile graph logs .*$",
+            "    docker compose --profile cortex logs --tail 20 cortex-api cortex-worker || true",
+            SCRIPT.read_text(),
+        )
+        self.assertEqual(count, 1)
+        script = self.home / "previous.sh"
+        script.write_text(previous)
+        for cortex, status in (("ok", 0), ("graph-crashes", 1)):
+            with self.subTest(cortex):
+                self.env_file(GRAPH_ON)
+                result = self.deploy(REAL, cortex=cortex, script=script)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assert_notetaker_updated()
+
+    def test_the_oldest_script_copes_with_graph_switched_on_before_the_code_is_there(self):
+        self.env_file(GRAPH_ON)
+        result = self.deploy(REAL, script=self.old_script())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"its code is not here yet", result.stdout)
+
+    def test_only_the_graph_service_is_given_the_microsoft_settings(self):
+        services = compose_services()
+        given = set(re.findall(r"\b(GRAPH_[A-Z_]+):", services.pop("cortex-graph")))
+        example = (HERE / "cortex" / ".env.example").read_text()
+        self.assertEqual(given, set(re.findall(r"(?m)^(GRAPH_[A-Z_]+)=", example)))
+        for name, block in services.items():
+            self.assertNotIn("GRAPH_", re.sub(r"(?m)#.*$", "", block), name)
 
     def test_files_removed_from_cortex_do_not_linger(self):
         (self.root / "cortex" / "cortex").mkdir(parents=True)

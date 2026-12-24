@@ -59,9 +59,10 @@ Read from the environment or `.env`.
 | `CORTEX_ASR_MODEL` | `large-v3` | Speech model, or a local model directory |
 | `CORTEX_ASR_DEVICE`, `CORTEX_ASR_COMPUTE` | `cpu`, `int8` | Speech hardware settings |
 | `CORTEX_DIARIZATION_MODEL`, `HF_TOKEN` | empty | Optional speaker separation |
-| `GRAPH_*` | off | See [Teams](docs/TEAMS.md) and `.env.example` |
+| `GRAPH_*` | off | See the [developer guide](../docs/DEVELOPER_GUIDE.md) and `.env.example` |
 
-The server's deployment passes on only the two tokens and the two `CORTEX_LLM_*` settings.
+The server's deployment passes on only the two tokens and the two `CORTEX_LLM_*` settings, and the `GRAPH_*` settings
+to its Graph service alone.
 
 ## Speech and language models
 
@@ -122,5 +123,5 @@ English. Not tested on a real device.
 
 ## More
 
-[Security](docs/SECURITY.md) · [Teams](docs/TEAMS.md) · [Bangla and Banglish quality](docs/BANGLISH_QA.md) ·
-[Plan](../docs/PLAN.md)
+[Developer guide](../docs/DEVELOPER_GUIDE.md) · [Security](docs/SECURITY.md) · [Teams](docs/TEAMS.md) ·
+[Bangla and Banglish quality](docs/BANGLISH_QA.md) · [Plan](../docs/PLAN.md)

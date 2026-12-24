@@ -61,7 +61,8 @@ print("busy" if json.load(urllib.request.urlopen(request, timeout=30))["meeting"
   fi
   if [ "$cortex" = failed ]; then
     echo "The notetaker is deployed, but Cortex FAILED." >&2
-    docker compose --profile cortex logs --tail 20 cortex-api cortex-worker || true
+    # These logs are public. The Graph poller writes only error codes to its log.
+    docker compose --profile cortex --profile graph logs --tail 20 cortex-api cortex-worker cortex-graph || true
     exit 1
   fi
   echo "deployed"

@@ -3,7 +3,10 @@
 
 Vexa has no pause, so this also sits between Vexa and Whisper as a relay:
 while paused, audio gets an empty reply and never reaches Whisper.
+The relay also keeps the meeting's audio for deploy/bilingual.py, which rewrites
+the transcript in Bangla and English after the meeting and then deletes it.
 """
+import array
 import base64
 import hmac
 import http.client
@@ -22,6 +25,9 @@ from urllib.parse import parse_qs, quote, urlsplit
 TEAMS_HOSTS = ("teams.microsoft.com", "teams.live.com", "teams.microsoft.us")
 MARGIN_BEFORE, MARGIN_AFTER = 1.0, 3.0  # seconds dropped around each pause
 MAX_WINDOW = 35.0  # Vexa resends at most about 28 s of audio
+BYTES_PER_SECOND = 32000  # 16 kHz, mono, 16-bit
+KEY = 8000  # bytes: the quarter second used to find where a clip continues audio already kept
+TAIL = int(MAX_WINDOW + 5) * BYTES_PER_SECOND
 
 CFG = {
     "vexa": os.environ.get("VEXA_URL", "http://127.0.0.1:18056"),
@@ -33,6 +39,7 @@ CFG = {
     "bot_name": os.environ.get("BOT_NAME", "Skarion Notetaker"),
     "names": os.environ.get("NAMES", ""),  # names and words Whisper should expect, comma separated
     "state_file": os.environ.get("STATE_FILE", "state.json"),
+    "data_dir": os.environ.get("DATA_DIR", ""),  # for audio and Bangla transcripts; unset keeps no audio
 }
 
 
@@ -42,14 +49,17 @@ class State:
     def __init__(self, path):
         self.path, self.lock = path, threading.Lock()
         self.paused_since, self.pauses, self.meeting, self.last_audio = None, [], None, None
+        self.meeting_id = None  # Vexa's number for this visit; a link can be joined more than once
         if os.path.exists(path):
             with open(path) as f:
                 saved = json.load(f)
             self.paused_since, self.pauses, self.meeting = saved["paused_since"], saved["pauses"], saved["meeting"]
+            self.meeting_id = saved.get("meeting_id")
 
     def _save(self):
         with open(self.path + ".tmp", "w") as f:
-            json.dump({"paused_since": self.paused_since, "pauses": self.pauses, "meeting": self.meeting}, f)
+            json.dump({"paused_since": self.paused_since, "pauses": self.pauses, "meeting": self.meeting,
+                       "meeting_id": self.meeting_id}, f)
         os.replace(self.path + ".tmp", self.path)
 
     def pause(self):
@@ -65,9 +75,9 @@ class State:
                 self.pauses, self.paused_since = recent + [[self.paused_since, now]], None
                 self._save()
 
-    def reset(self, meeting):
+    def reset(self, meeting, meeting_id=None):
         with self.lock:
-            self.paused_since, self.pauses, self.meeting = None, [], meeting
+            self.paused_since, self.pauses, self.meeting, self.meeting_id = None, [], meeting, meeting_id
             self._save()
 
 
@@ -134,6 +144,84 @@ def without_noise(result):
     return {**result, "segments": kept, "text": " ".join(s["text"].strip() for s in kept)}
 
 
+def pcm_of(body):
+    """The 16 kHz mono 16-bit samples of the WAV clip inside a multipart upload, or None."""
+    i = body.find(b"RIFF")
+    if i < 0:
+        return None
+    form, pos = None, i + 12
+    while pos + 8 <= len(body):
+        name, size = body[pos:pos + 4], struct.unpack_from("<I", body, pos + 4)[0]
+        if name == b"fmt " and pos + 24 <= len(body):
+            form = struct.unpack_from("<HHIIHH", body, pos + 8)
+        elif name == b"data":
+            if not form or (form[0], form[1], form[2], form[5]) != (1, 1, 16000, 16):
+                return None
+            data = body[pos + 8:pos + 8 + size]
+            return data[:len(data) // 2 * 2]
+        pos += 8 + size + (size & 1)
+    return None
+
+
+def silence_pauses(pcm, arrived, pauses):
+    """The clip with everything said during a pause blanked. Vexa resends that audio after resume."""
+    start, out = arrived - len(pcm) / BYTES_PER_SECOND, bytearray(pcm)
+    for a, b in pauses:
+        first = max(0, int((a - MARGIN_BEFORE - start) * 16000) * 2)
+        last = min(len(out), int((b + MARGIN_AFTER - start) * 16000) * 2)
+        if last > first:
+            out[first:last] = bytes(last - first)
+    return bytes(out)
+
+
+class Recorder:
+    """Keeps a meeting's audio on disk, one file for each stretch of speech.
+
+    Vexa sends a stretch again and again, longer each time and later without its beginning,
+    so a clip that starts inside audio already kept only adds what is new.
+    """
+
+    def __init__(self, root):
+        self.root, self.lock, self.meeting, self.tracks = root, threading.Lock(), None, []
+
+    def add(self, meeting_id, pcm, arrived):
+        samples = array.array("h", pcm)
+        # Match on a piece with sound in it: one stretch of silence looks like any other.
+        at = next((i * 2 for i in range(0, len(samples), KEY // 2)
+                   if max(samples[i:i + KEY // 2]) > 100 or min(samples[i:i + KEY // 2]) < -100), None)
+        if at is None:
+            return
+        key = pcm[at:at + KEY]
+        with self.lock:
+            if meeting_id != self.meeting:
+                self.meeting, self.tracks = meeting_id, []
+            for track in reversed(self.tracks[-20:]):
+                found = track[1].rfind(key)
+                if found >= 0 and found % 2 == 0:
+                    new = pcm[at + len(track[1]) - found:]
+                    break
+            else:
+                folder = os.path.join(self.root, "audio", str(meeting_id))
+                os.makedirs(folder, exist_ok=True)
+                began = arrived - len(pcm) / BYTES_PER_SECOND
+                track, new = [os.path.join(folder, f"{int(began * 1000)}.pcm"), b""], pcm
+                self.tracks.append(track)
+            if new:
+                with open(track[0], "ab") as f:
+                    f.write(new)
+                track[1] = (track[1] + new)[-TAIL:]
+
+
+def final_path(meeting_id):
+    """Where deploy/bilingual.py puts the rewritten transcript of a meeting."""
+    return os.path.join(CFG["data_dir"], "transcripts", f"{meeting_id}.json")
+
+
+def being_checked(meeting_id):
+    """Whether the meeting's audio is still waiting to be looked at for Bangla."""
+    return bool(CFG["data_dir"]) and os.path.isdir(os.path.join(CFG["data_dir"], "audio", str(meeting_id)))
+
+
 def call(method, url, body=None, headers=None, timeout=20):
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
@@ -164,7 +252,12 @@ def active_meeting():
 
 
 def saved_lines(meeting_id):
-    """One meeting's text as [{time, speaker, text}], oldest first, or None if Vexa cannot give it."""
+    """One meeting's text as [{time, speaker, text}], oldest first, or None if Vexa cannot give it.
+
+    A meeting with Bangla in it has been rewritten, and that is then its only transcript."""
+    if CFG["data_dir"] and os.path.exists(final_path(meeting_id)):
+        with open(final_path(meeting_id), encoding="utf-8") as f:
+            return json.load(f)
     status, data = vexa("GET", f"/transcripts/by-id/{meeting_id}")
     if status != 200:
         return None
@@ -192,8 +285,9 @@ def saved_meetings():
         lines = saved_lines(m["id"])
         if lines is None:
             raise RuntimeError("Vexa could not give one of the transcripts")
-        if lines:
-            out.append({"id": m["id"], "start": m["start_time"], "lines": len(lines)})
+        pending = being_checked(m["id"])
+        if lines or pending:
+            out.append({"id": m["id"], "start": m["start_time"], "lines": len(lines), "pending": pending})
     return sorted(out, key=lambda m: m["start"], reverse=True)
 
 
@@ -247,6 +341,7 @@ class Relay(Base):
         state.last_audio = arrived
         if state.paused_since:
             return self.reply(200, empty_result())
+        self.keep(body, arrived, state)
         content_type = self.headers.get("Content-Type", "")
         status, raw = call("POST", CFG["whisper"] + self.path, with_hints(body, content_type),
                            {"Content-Type": content_type}, timeout=120)
@@ -257,6 +352,17 @@ class Relay(Base):
         if since:  # paused while Whisper was working: keep what was said before the pause
             pauses = pauses + [[since, time.time()]]
         self.reply(200, strip_paused(without_noise(json.loads(raw)), arrived, audio_seconds(body), pauses))
+
+
+    def keep(self, body, arrived, state):
+        recorder, meeting_id = self.server.recorder, state.meeting_id
+        pcm = pcm_of(body) if recorder and meeting_id else None
+        if not pcm:
+            return
+        try:
+            recorder.add(meeting_id, silence_pauses(pcm, arrived, state.pauses), arrived)
+        except OSError as e:  # a full disk must not stop the live transcript
+            print("could not keep audio:", e, flush=True)
 
 
 class Panel(Base):
@@ -353,7 +459,7 @@ class Panel(Base):
         status, data = vexa("POST", "/bots", {"meeting_url": url, "bot_name": CFG["bot_name"],
                                              "recording_enabled": False})
         if status < 300:
-            state.reset(data.get("native_meeting_id"))
+            state.reset(data.get("native_meeting_id"), data.get("id"))
         self.reply(status, data)
 
 
@@ -432,7 +538,8 @@ async function loadSaved() {
       title = document.createElement('summary'), text = document.createElement('div'),
       save = document.createElement('a');
     const when = new Date(m.start).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
-    title.textContent = `${when} \u00b7 ${m.lines} ${m.lines === 1 ? 'line' : 'lines'}`;
+    title.textContent = `${when} \u00b7 ${m.lines} ${m.lines === 1 ? 'line' : 'lines'}`
+      + (m.pending ? ' \u00b7 checking for Bangla\u2026' : '');
     box.dataset.id = m.id;
     box.ontoggle = () => { if (box.open) showLines(text, m.id); };
     box.open = open.has(String(m.id));
@@ -452,9 +559,9 @@ loadSaved(); setInterval(loadSaved, 15000);
 """
 
 
-def serve(handler, bind, port, state):
+def serve(handler, bind, port, state, recorder=None):
     server = ThreadingHTTPServer((bind, port), handler)
-    server.state = state
+    server.state, server.recorder = state, recorder
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -465,7 +572,9 @@ def main():
         raise SystemExit("Set VEXA_API_KEY, RELAY_TOKEN and PANEL_PASSWORD. Missing: " + ", ".join(missing))
     state = State(CFG["state_file"])
     serve(Panel, os.environ.get("PANEL_BIND", "127.0.0.1"), int(os.environ.get("PANEL_PORT", "18500")), state)
-    serve(Relay, os.environ.get("RELAY_BIND", "127.0.0.1"), int(os.environ.get("RELAY_PORT", "18501")), state)
+    recorder = Recorder(CFG["data_dir"]) if CFG["data_dir"] else None
+    serve(Relay, os.environ.get("RELAY_BIND", "127.0.0.1"), int(os.environ.get("RELAY_PORT", "18501")), state,
+          recorder)
     threading.Event().wait()
 
 

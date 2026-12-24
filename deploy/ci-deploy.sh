@@ -26,7 +26,7 @@ print("busy" if json.load(urllib.request.urlopen(request, timeout=30))["meeting"
   cp -R "$new/deploy/." "$root/deploy/" # .env and everything else that is only on the server stays
   cp "$new/notetaker.py" "$root/notetaker.py"
   sh setup.sh </dev/null
-  docker compose up -d --force-recreate notetaker # it reads notetaker.py only when it starts
+  docker compose up -d --force-recreate notetaker bangla # they read their code only when they start
 
   # The page must answer and ask for its password, and every service must stay up.
   code=000

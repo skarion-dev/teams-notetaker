@@ -65,5 +65,5 @@ for attempt in range(60):
         time.sleep(3)
 PY
 
-docker compose up -d notetaker
+docker compose up -d notetaker bangla
 docker compose ps --format '{{.Service}}: {{.Status}}'

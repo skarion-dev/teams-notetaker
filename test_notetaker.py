@@ -3,6 +3,8 @@ import base64
 import http.client
 import json
 import os
+import random
+import struct
 import tempfile
 import time
 import unittest
@@ -15,6 +17,22 @@ LINK = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_x%40thread.v2/0"
 def flac_upload(seconds, rate=16000):
     v = (rate << 44) | (15 << 36) | int(seconds * rate)
     return b"--x\r\n\r\nfLaC" + bytes(14) + v.to_bytes(8, "big") + bytes(16) + b"\r\n--x--"
+
+
+def noise(seconds, seed=1):
+    """Audio unlike any other stretch of it, as speech is."""
+    values = random.Random(seed)
+    return b"".join(struct.pack("<h", values.randrange(-3000, 3000)) for _ in range(int(seconds * 16000)))
+
+
+def wav_upload(pcm):
+    fmt = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+    wav = (b"RIFF\0\0\0\0WAVEfmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(pcm)) + pcm)
+    return b"--x\r\n\r\n" + wav + b"\r\n--x--"
+
+
+def cut(pcm, start, end):
+    return pcm[int(start * 32000):int(end * 32000)]
 
 
 def said(second, speaker, text):
@@ -46,7 +64,7 @@ class Vexa(n.Base):
     def do_POST(self):
         self.calls.append(("POST", self.path, json.loads(self.body())))
         self.bots.append({"native_meeting_id": "19:meeting_x@thread.v2"})
-        self.reply(201, {"native_meeting_id": "19:meeting_x@thread.v2"})
+        self.reply(201, {"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"})
 
     def do_DELETE(self):
         self.calls.append(("DELETE", self.path, None))
@@ -70,7 +88,11 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(tempfile.mkdtemp(), "state.json")
         self.state = n.State(self.path)
-        self.servers = [n.serve(h, "127.0.0.1", 0, self.state) for h in (Vexa, Whisper, n.Panel, n.Relay)]
+        self.data = tempfile.mkdtemp()
+        n.CFG["data_dir"] = self.data
+        self.addCleanup(n.CFG.update, data_dir="")
+        self.servers = [n.serve(h, "127.0.0.1", 0, self.state, n.Recorder(self.data))
+                        for h in (Vexa, Whisper, n.Panel, n.Relay)]
         urls = [f"http://127.0.0.1:{s.server_port}" for s in self.servers]
         n.CFG.update(vexa=urls[0], whisper=urls[1], vexa_key="k", relay_token="t", user="u", password="p")
         self.panel, self.relay = urls[2], urls[3]
@@ -94,6 +116,65 @@ class Tests(unittest.TestCase):
             headers["X-Panel"] = "1"
         status, raw = n.call(method, self.panel + path, json.dumps(body).encode() if body else None, headers)
         return status, raw
+
+    def kept(self, meeting_id):
+        """The audio files of a meeting, oldest first."""
+        folder = os.path.join(self.data, "audio", str(meeting_id))
+        names = sorted(os.listdir(folder), key=lambda f: int(f[:-4])) if os.path.isdir(folder) else []
+        out = []
+        for name in names:
+            with open(os.path.join(folder, name), "rb") as f:
+                out.append(f.read())
+        return out
+
+    def test_keeps_resent_audio_only_once(self):
+        stretch, recorder = noise(20), n.Recorder(self.data)
+        # Vexa sends a growing clip, then one that has lost its beginning, then only the latest part.
+        for start, end in ((0, 6), (0, 10), (4, 14), (13, 20), (13, 18)):
+            recorder.add(7, cut(stretch, start, end), 1000 + end)
+        self.assertEqual(self.kept(7), [stretch])
+        other = noise(3, seed=2)
+        recorder.add(7, other, 1030)
+        self.assertEqual(self.kept(7), [stretch, other])
+
+    def test_audio_is_matched_past_leading_silence_and_silence_alone_is_not_kept(self):
+        recorder, spoken = n.Recorder(self.data), bytes(32000) + noise(4)
+        recorder.add(7, bytes(64000), 1000)
+        self.assertEqual(self.kept(7), [])
+        recorder.add(7, cut(spoken, 0, 3), 1003)
+        recorder.add(7, spoken, 1005)
+        self.assertEqual(self.kept(7), [spoken])
+
+    def test_audio_resent_from_a_pause_is_blanked(self):
+        pcm = noise(20)
+        out = n.silence_pauses(pcm, 1020, [[1005, 1008]])  # blanked from 1 s before to 3 s after
+        self.assertEqual(out, cut(pcm, 0, 4) + bytes(7 * 32000) + cut(pcm, 11, 20))
+
+    def test_relay_keeps_audio_only_when_not_paused(self):
+        def send(pcm):
+            n.call("POST", self.relay + "/v1/audio/transcriptions", wav_upload(pcm), {"Authorization": "Bearer t"})
+
+        self.state.reset("19:x", 7)
+        first = noise(3)
+        send(first)
+        self.state.pause()
+        send(noise(3, seed=2))
+        self.assertEqual(self.kept(7), [first])
+
+    def test_rewritten_transcript_replaces_the_live_one(self):
+        os.makedirs(os.path.join(self.data, "transcripts"))
+        line = {"time": "2026-12-24T17:37:32Z", "speaker": "A", "text": "\u0986\u09ae\u09be\u09b0 \u0995\u09be\u099c"}
+        with open(n.final_path(2), "w", encoding="utf-8") as f:
+            json.dump([line], f, ensure_ascii=False)
+        self.assertEqual(json.loads(self.ui("GET", "/api/meetings/2")[1])["lines"], [line])
+        self.assertIn(line["text"], self.ui("GET", "/api/meetings/2.txt?tz=0")[1].decode())
+        listed = {m["id"]: m for m in json.loads(self.ui("GET", "/api/meetings")[1])["meetings"]}
+        self.assertEqual((listed[2]["lines"], listed[2]["pending"]), (1, False))
+
+    def test_meeting_still_to_be_checked_is_listed_even_with_no_lines(self):
+        os.makedirs(os.path.join(self.data, "audio", "3"))  # all Bangla: the English model may hear nothing
+        listed = {m["id"]: m for m in json.loads(self.ui("GET", "/api/meetings")[1])["meetings"]}
+        self.assertTrue(listed[3]["pending"])
 
     def test_reads_clip_length(self):
         self.assertEqual(n.audio_seconds(flac_upload(12.5)), 12.5)
@@ -203,6 +284,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": "https://evil.example/x"})[0], 400)
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": LINK})[0], 201)
         self.assertFalse(Vexa.calls[0][2]["recording_enabled"])
+        self.assertEqual(n.State(self.path).meeting_id, 7)
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": LINK})[0], 409)
         self.ui("POST", "/api/pause")
         self.assertTrue(json.loads(self.ui("GET", "/api/state")[1])["paused"])

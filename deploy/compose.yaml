@@ -74,6 +74,7 @@ services:
       RELAY_TOKEN: ${RELAY_TOKEN}
       PANEL_PASSWORD: ${PANEL_PASSWORD}
       STATE_FILE: /data/state.json
+      DATA_DIR: /data  # keeps each meeting's audio until bangla has looked at it
       NAMES: ${NAMES:-}  # names and words to listen for, e.g. your company and your team
       PANEL_BIND: 0.0.0.0
       RELAY_BIND: 0.0.0.0
@@ -81,5 +82,26 @@ services:
     volumes:
       - ../notetaker.py:/app/notetaker.py:ro
       - panel:/data
+
+  # Rewrites a finished meeting's transcript when someone spoke Bangla. Idle, it uses next to nothing.
+  bangla:
+    <<: *common
+    image: fedirz/faster-whisper-server:latest-cpu@sha256:760e5e43d427dc6cfbbc4731934b908b7de9c7e6d5309c6a1f0c8c923a5b6030
+    mem_limit: 2g
+    cpus: 2  # of 6: live meetings and the databases keep the rest
+    entrypoint: [/root/faster-whisper-server/.venv/bin/python, -u, /app/bilingual.py]
+    command: []
+    environment:
+      VEXA_URL: http://vexa:8056
+      VEXA_API_KEY: ${VEXA_API_KEY}
+      WHISPER_MODEL: ${WHISPER_MODEL}
+      NAMES: ${NAMES:-}
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - ./bilingual.py:/app/bilingual.py:ro
+      - panel:/data
+      - models:/root/.cache/huggingface:ro
+      - ../models:/models:ro  # too big for the repository: bilingual.py says where they come from
 
 volumes: {pgdata: {}, models: {}, state: {}, panel: {}}

@@ -39,9 +39,9 @@ class Rewrite(unittest.TestCase):
                               (106, 110, 0.13, 0.05, "আমার কাজ"),
                               (111, 114, 0.01, 0.72, "মিটিং টেস্ট করা"),  # not clearly English
                               (115, 116, 0.0, 0.9, "")],
-                             [(100, 105, "Rian"), (106, 116, "Zoë")])
+                             [(100, 105, "Ana"), (106, 116, "Zoë")])
         self.assertEqual([(x["speaker"], x["text"]) for x in lines],
-                         [("Rian", "en: hello"), ("Zoë", "bn: আমার কাজ মিটিং টেস্ট করা")])
+                         [("Ana", "en: hello"), ("Zoë", "bn: আমার কাজ মিটিং টেস্ট করা")])
         self.assertEqual(lines[0]["time"], "1970-01-01T00:01:40Z")
         self.assertEqual(self.loaded, ["bn", "en"])
 

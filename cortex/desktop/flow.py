@@ -1,11 +1,15 @@
 """Visible, explicitly started microphone dictation. Local only; no background capture."""
 
+import tempfile
+import threading
 import tkinter as tk
-from tkinter import ttk, messagebox
-import tempfile, wave, threading, os
+import wave
 from pathlib import Path
+from tkinter import messagebox, ttk
+
 import sounddevice as sd
-from cortex import speech, intelligence
+
+from cortex import intelligence, speech
 
 
 class Flow:
@@ -60,7 +64,7 @@ class Flow:
         try:
             self.stream = sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", callback=callback)
             self.stream.start()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - shown to the user
             if self.stream:
                 self.stream.close()
             self.stream = None
@@ -114,8 +118,9 @@ class Flow:
                     else:
                         note = "No local language model configured — original text shown"
                 self.root.after(0, lambda: self.finish(result, note))
-            except Exception as e:
-                self.root.after(0, lambda err=type(e).__name__: self.finish("", f"Processing failed: {err}"))
+            except Exception as e:  # noqa: BLE001 - shown to the user
+                message = f"Processing failed: {type(e).__name__}"
+                self.root.after(0, lambda: self.finish("", message))
 
         threading.Thread(target=work, daemon=True).start()
 

@@ -1,24 +1,8 @@
-import pytest, json, httpx
-from fastapi.testclient import TestClient
-from cortex import store, worker, speech, intelligence, graph
-from cortex.api import app
+import httpx
+import pytest
+from conftest import HEAD
 
-TOKEN = "a" * 32
-HEAD = {"Authorization": "Bearer " + TOKEN}
-
-
-@pytest.fixture(autouse=True)
-def env(tmp_path, monkeypatch):
-    monkeypatch.setenv("CORTEX_DATA", str(tmp_path))
-    monkeypatch.setenv("CORTEX_ADMIN_TOKEN", TOKEN)
-    monkeypatch.delenv("CORTEX_LLM_MODEL", raising=False)
-    store.init()
-
-
-@pytest.fixture
-def client():
-    with TestClient(app) as c:
-        yield c
+from cortex import graph, intelligence, speech, store, worker
 
 
 def put(c):

@@ -1,12 +1,20 @@
 """Single-tenant, administrator-only pilot API. No implicit public data access."""
 
-import os, secrets, json, re
-from pathlib import Path
+import json
+import os
+import secrets
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, Header, HTTPException, Form, File, UploadFile
-from fastapi.responses import FileResponse
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from . import store, intelligence
+
+from . import intelligence, store, web
+
+STATIC = Path(__file__).parent / "static"
 
 
 @asynccontextmanager
@@ -15,24 +23,37 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title="Skarion Cortex", version="2.0.0", lifespan=lifespan)
+# The interactive docs pages load script from a CDN, which the security policy forbids.
+app = FastAPI(title="Skarion Cortex", version="2.0.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+def matches_token(authorization, token):
+    # Bytes, because compare_digest refuses non-ASCII text.
+    return len(token) >= 24 and secrets.compare_digest(authorization.encode(), ("Bearer " + token).encode())
 
 
 def auth(authorization: str = Header(default="")):
     token = os.getenv("CORTEX_ADMIN_TOKEN", "")
     if len(token) < 24:
         raise HTTPException(503, "Configure an administrator token of at least 24 characters")
-    if not secrets.compare_digest(authorization, "Bearer " + token):
+    if not matches_token(authorization, token):
         raise HTTPException(401, "Authentication required")
     return "admin"
 
 
 def ingest_auth(authorization: str = Header(default="")):
     for name in ("CORTEX_ADMIN_TOKEN", "CORTEX_INGEST_TOKEN"):
-        t = os.getenv(name, "")
-        if len(t) >= 24 and secrets.compare_digest(authorization, "Bearer " + t):
+        if matches_token(authorization, os.getenv(name, "")):
             return "admin" if name == "CORTEX_ADMIN_TOKEN" else "ingest"
     raise HTTPException(401, "Authentication required")
+
+
+app.add_middleware(web.Guard, authorize_upload=ingest_auth)
+
+
+Admin = Annotated[str, Depends(auth)]
+Ingester = Annotated[str, Depends(ingest_auth)]
 
 
 def require(cid):
@@ -48,7 +69,12 @@ def bad(e):
 
 @app.get("/")
 def home():
-    return FileResponse(Path(__file__).parent / "static/index.html", headers={"Cache-Control": "no-store"})
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return Response(status_code=204)
 
 
 @app.get("/health")
@@ -72,6 +98,7 @@ class TextInput(BaseModel):
     consent: bool = False
     occurred: str | None = None
     external_id: str | None = None
+    source: Literal["manual", "notetaker"] = "manual"
 
 
 class Review(BaseModel):
@@ -95,12 +122,12 @@ class Ask(BaseModel):
 
 
 @app.get("/api/candidates")
-def candidates(_=Depends(auth)):
+def candidates(_: Admin):
     return store.candidates()
 
 
 @app.post("/api/candidates")
-def candidate(item: Candidate, _=Depends(auth)):
+def candidate(item: Candidate, _: Admin):
     try:
         store.put_candidate(item.model_dump())
         return {"ok": True}
@@ -109,10 +136,10 @@ def candidate(item: Candidate, _=Depends(auth)):
 
 
 @app.post("/api/ingest/text")
-def ingest_text(item: TextInput, actor=Depends(ingest_auth)):
+def ingest_text(item: TextInput, actor: Ingester):
     try:
         cid, created = store.ingest(
-            source="manual",
+            source=item.source,
             external_id=item.external_id,
             title=item.title,
             kind=item.kind,
@@ -122,30 +149,33 @@ def ingest_text(item: TextInput, actor=Depends(ingest_auth)):
             original=item.text,
             actor=actor,
         )
-        return {"id": cid, "created": created}
+        return ingested(cid, created)
     except ValueError as e:
         raise bad(e)
 
 
+def ingested(cid, created):
+    if cid is None:
+        return {"id": None, "created": False, "deleted": True}
+    return {"id": cid, "created": created}
+
+
 @app.post("/api/ingest/audio")
-async def ingest_audio(
-    file: UploadFile = File(...),
-    title: str = Form(...),
-    consent: bool = Form(False),
-    participants: str = Form("[]"),
-    kind: str = Form("meeting"),
-    actor=Depends(ingest_auth),
+def ingest_audio(
+    actor: Ingester,
+    file: Annotated[UploadFile, File()],
+    title: Annotated[str, Form()],
+    consent: Annotated[bool, Form()] = False,
+    participants: Annotated[str, Form()] = "[]",
+    kind: Annotated[str, Form()] = "meeting",
 ):
     if not consent:
         raise HTTPException(400, "Recording and processing authorization required")
-    limit = int(os.getenv("CORTEX_MAX_UPLOAD_MB", "250")) * 1024 * 1024
-    content = await file.read(limit + 1)
-    if not content or len(content) > limit:
-        raise HTTPException(413, "Empty file or upload limit exceeded")
     try:
         people = json.loads(participants)
         if not isinstance(people, list) or not all(isinstance(x, str) for x in people):
             raise ValueError("Participants must be a JSON string array")
+        staged = store.stage(iter(lambda: file.file.read(1024 * 1024), b""), store.upload_limit())
         cid, created = store.ingest(
             source="manual_audio",
             external_id=None,
@@ -153,30 +183,43 @@ async def ingest_audio(
             kind=kind,
             consent="confirmed",
             participants=people,
-            media_bytes=content,
+            media_path=staged,
             extension=Path(file.filename or "").suffix.lower(),
             actor=actor,
         )
-        return {"id": cid, "created": created}
+        return ingested(cid, created)
+    except store.UploadRejected as e:
+        raise HTTPException(413, str(e))
     except ValueError as e:
         raise bad(e)
 
 
 @app.get("/api/communications")
-def communications(q: str = "", candidate_id: str = "", status: str = "", limit: int = 100, _=Depends(auth)):
+def communications(_: Admin, q: str = "", candidate_id: str = "", status: str = "", limit: int = 100):
     return store.search(q, candidate_id, status, min(max(limit, 1), 200))
 
 
 @app.get("/api/communications/{cid}")
-def detail(cid: str, _=Depends(auth)):
+def detail(cid: str, _: Admin):
     r = require(cid)
     with store.db() as c:
         store.audit(c, "admin", "read", cid)
     return r
 
 
+@app.delete("/api/communications/{cid}")
+def delete(cid: str, _: Admin):
+    try:
+        store.delete(cid)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except store.Busy as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
 @app.get("/api/communications/{cid}/audio")
-def audio(cid: str, _=Depends(auth)):
+def audio(cid: str, _: Admin):
     r = require(cid)
     if not r["media"]:
         raise HTTPException(404, "No source media")
@@ -189,7 +232,7 @@ def audio(cid: str, _=Depends(auth)):
 
 
 @app.post("/api/communications/{cid}/review")
-def review(cid: str, item: Review, _=Depends(auth)):
+def review(cid: str, item: Review, _: Admin):
     require(cid)
     try:
         store.review_link(cid, item.candidate_id, item.accept)
@@ -199,11 +242,11 @@ def review(cid: str, item: Review, _=Depends(auth)):
 
 
 @app.post("/api/communications/{cid}/retry")
-def retry(cid: str, _=Depends(auth)):
+def retry(cid: str, _: Admin):
     require(cid)
     with store.db() as c:
         result = c.execute(
-            "UPDATE jobs SET state='queued',error=NULL,updated=? WHERE communication_id=? AND state IN ('failed','done')",
+            "UPDATE jobs SET state='queued',attempts=0,error=NULL,updated=? WHERE communication_id=? AND state IN ('failed','done')",
             (store.now(), cid),
         )
         if not result.rowcount:
@@ -214,7 +257,7 @@ def retry(cid: str, _=Depends(auth)):
 
 
 @app.get("/api/review")
-def reviews(_=Depends(auth)):
+def reviews(_: Admin):
     with store.db() as c:
         return [
             dict(x)
@@ -225,7 +268,7 @@ def reviews(_=Depends(auth)):
 
 
 @app.get("/api/commitments")
-def commitments(_=Depends(auth)):
+def commitments(_: Admin):
     with store.db() as c:
         return [
             dict(x)
@@ -236,7 +279,7 @@ def commitments(_=Depends(auth)):
 
 
 @app.post("/api/commitments/{kid}")
-def commitment(kid: str, item: State, _=Depends(auth)):
+def commitment(kid: str, item: State, _: Admin):
     if item.state not in ("proposed", "confirmed", "done", "dismissed"):
         raise HTTPException(400, "Invalid state")
     with store.db() as c:
@@ -247,12 +290,12 @@ def commitment(kid: str, item: State, _=Depends(auth)):
 
 
 @app.get("/api/coverage")
-def coverage(_=Depends(auth)):
+def coverage(_: Admin):
     return store.coverage()
 
 
 @app.post("/api/calls/{call_id}/disposition")
-def disposition(call_id: str, item: Disposition, _=Depends(auth)):
+def disposition(call_id: str, item: Disposition, _: Admin):
     try:
         store.disposition(call_id, item.disposition, item.communication_id, item.note)
         return {"ok": True}
@@ -261,13 +304,13 @@ def disposition(call_id: str, item: Disposition, _=Depends(auth)):
 
 
 @app.post("/api/ask")
-def ask(item: Ask, _=Depends(auth)):
+def ask(item: Ask, _: Admin):
     hits = store.retrieve(item.question, item.candidate_id)
     return intelligence.answer(item.question, hits)
 
 
 @app.get("/api/audit")
-def audit(_=Depends(auth)):
+def audit(_: Admin):
     with store.db() as c:
         return [dict(x) for x in c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 500")]
 
@@ -278,7 +321,7 @@ class Correction(BaseModel):
 
 
 @app.post("/api/communications/{cid}/corrections")
-def correction(cid: str, item: Correction, _=Depends(auth)):
+def correction(cid: str, item: Correction, _: Admin):
     require(cid)
     try:
         store.correct(cid, item.segment_id, item.text)

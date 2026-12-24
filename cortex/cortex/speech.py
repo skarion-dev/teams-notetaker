@@ -1,5 +1,11 @@
-import re, os, html
+import html
+import os
+import re
 from functools import lru_cache
+
+
+class Unavailable(RuntimeError):
+    """This worker cannot do speech recognition. The message is safe to show."""
 
 
 def timestamp(x):
@@ -7,43 +13,51 @@ def timestamp(x):
     return sum(float(v) * 60**i for i, v in enumerate(reversed(a)))
 
 
+# <v Name> or <v.loud.other Name>
+VOICE = re.compile(r"<v(?:\.[^\s>]*)?[ \t\n]+([^>]*)>")
+
+
+def voices(body):
+    """Split a cue into (speaker, text) parts, one per voice tag."""
+    pieces = VOICE.split(body)
+    speakers = ["Unknown"] + [html.unescape(x).strip() or "Unknown" for x in pieces[1::2]]
+    out = []
+    for speaker, piece in zip(speakers, pieces[0::2]):
+        text = " ".join(html.unescape(re.sub(r"<[^>]*>", "", piece)).split())
+        if text:
+            out.append((speaker, text))
+    return out
+
+
 def parse(text):
     """Preserve native cue times and speaker names; plain text gets unknown timestamps."""
     out = []
-    if text.lstrip("\ufeff").startswith("WEBVTT"):
-        for block in re.split(r"\n\s*\n", text.replace("\r", "")):
-            lines = block.splitlines()
-            idx = next((i for i, l in enumerate(lines) if "-->" in l), None)
+
+    def add(start, end, speaker, body, timed):
+        out.append(
+            {"id": f"s{len(out) + 1}", "start": start, "end": end, "speaker": speaker, "text": body, "timed": timed}
+        )
+
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if text.startswith("WEBVTT"):
+        for block in re.split(r"\n[ \t]*\n", text):
+            lines = block.strip("\n").split("\n")
+            if re.match(r"(NOTE|STYLE|REGION)(\s|$)", lines[0]):
+                continue
+            idx = next((i for i, line in enumerate(lines) if "-->" in line), None)
             if idx is None:
                 continue
             a, b = lines[idx].split("-->", 1)
-            body = " ".join(lines[idx + 1 :])
-            m = re.search(r"<v\s+([^>]+)>", body)
-            clean = html.unescape(re.sub(r"<[^>]+>", "", body)).strip()
-            if clean:
-                out.append(
-                    {
-                        "id": f"s{len(out) + 1}",
-                        "start": timestamp(a.strip()),
-                        "end": timestamp(b.strip().split()[0]),
-                        "speaker": html.unescape(m.group(1)) if m else "Unknown",
-                        "text": clean,
-                        "timed": True,
-                    }
-                )
+            settings = b.split()
+            if not settings:
+                raise ValueError("Cue without an end time")
+            start, end = timestamp(a.strip()), timestamp(settings[0])
+            for speaker, body in voices("\n".join(lines[idx + 1 :])):
+                add(start, end, speaker, body, True)
     else:
-        for line in text.splitlines():
+        for line in text.split("\n"):
             if line.strip():
-                out.append(
-                    {
-                        "id": f"s{len(out) + 1}",
-                        "start": 0.0,
-                        "end": 0.0,
-                        "speaker": "Unknown",
-                        "text": line.strip(),
-                        "timed": False,
-                    }
-                )
+                add(0.0, 0.0, "Unknown", line.strip(), False)
     if not out:
         raise ValueError("No transcript segments found")
     return out
@@ -51,7 +65,12 @@ def parse(text):
 
 @lru_cache(maxsize=2)
 def model(name):
-    from faster_whisper import WhisperModel
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        raise Unavailable(
+            "Speech recognition is not installed on this worker. Audio needs the speech worker image (faster-whisper)."
+        ) from None
 
     return WhisperModel(
         name, device=os.getenv("CORTEX_ASR_DEVICE", "cpu"), compute_type=os.getenv("CORTEX_ASR_COMPUTE", "int8")
@@ -67,7 +86,7 @@ def diarizer(name):
 
 def transcribe(path, vocabulary=()):
     m = model(os.getenv("CORTEX_ASR_MODEL", "large-v3"))
-    segments, info = m.transcribe(
+    segments, _info = m.transcribe(
         str(path),
         task="transcribe",
         multilingual=True,
@@ -101,7 +120,8 @@ def transcribe(path, vocabulary=()):
     name = os.getenv("CORTEX_DIARIZATION_MODEL")
     if name:
         # Decode to mono WAV for diarization; never identify a person from their voice.
-        import subprocess, tempfile
+        import subprocess
+        import tempfile
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as d:

@@ -1,5 +1,6 @@
 #!/bin/sh
 # Run on the server. Safe to run again: existing secrets are kept.
+# Exits 75 when the notetaker is set up but Cortex, switched on in .env, could not be.
 set -eu
 cd "$(dirname "$0")"
 umask 077
@@ -12,6 +13,8 @@ if [ ! -f .env ]; then
     echo "VEXA_API_KEY="
   } > .env
 fi
+
+[ -z "$(tail -c1 .env)" ] || echo >> .env  # never glue a new line onto the last one
 
 grep -q '^INTERNAL_API_SECRET=' .env || echo "INTERNAL_API_SECRET=$(openssl rand -hex 32)" >> .env
 
@@ -66,4 +69,27 @@ for attempt in range(60):
 PY
 
 docker compose up -d notetaker
+
+# Cortex comes last, so that nothing wrong with it can stop the notetaker from being set up.
+cortex=ok
+if docker compose config --services | grep -qx cortex-api; then
+  for k in CORTEX_ADMIN_TOKEN CORTEX_INGEST_TOKEN; do
+    grep -q "^$k=." .env && continue
+    sed -i "/^$k=$/d" .env
+    echo "$k=$(openssl rand -hex 32)" >> .env
+  done
+  docker compose up -d notetaker  # it is given the token made just now
+  if [ ! -f ../cortex/Dockerfile ]; then
+    echo "Cortex is switched on, but its code is not here yet. The next deploy brings it."
+  elif ! { timeout 900 docker compose build cortex-api && docker compose up -d cortex-api cortex-worker; }; then
+    echo "CORTEX FAILED to build or start. The notetaker is not affected." >&2
+    cortex=failed
+  fi
+else
+  # Switched off: remove its containers, if there are any. The data volume stays.
+  docker compose --profile cortex rm --stop --force cortex-api cortex-worker ||
+    echo "could not remove the Cortex containers" >&2
+fi
+
 docker compose ps --format '{{.Service}}: {{.Status}}'
+[ "$cortex" = ok ] || exit 75

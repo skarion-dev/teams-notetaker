@@ -3,11 +3,15 @@
 
 Vexa has no pause, so this also sits between Vexa and Whisper as a relay:
 while paused, audio gets an empty reply and never reaches Whisper.
+
+If switched on, it also sends the saved text of finished meetings to Cortex (see cortex_on).
 """
 import base64
 import hmac
+import html
 import http.client
 import json
+import math
 import os
 import re
 import struct
@@ -22,6 +26,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 TEAMS_HOSTS = ("teams.microsoft.com", "teams.live.com", "teams.microsoft.us")
 MARGIN_BEFORE, MARGIN_AFTER = 1.0, 3.0  # seconds dropped around each pause
 MAX_WINDOW = 35.0  # Vexa resends at most about 28 s of audio
+LOOK_EVERY = 60  # seconds between looks for finished meetings to send to Cortex
+LONGEST_GAP = 3600  # between tries when sending keeps failing
+EMPTY_LOOKS = 10  # unchanged looks before a meeting with no text is given up on
+REMEMBERED = 1000  # meetings the record of what was sent keeps
 
 CFG = {
     "vexa": os.environ.get("VEXA_URL", "http://127.0.0.1:18056"),
@@ -33,6 +41,9 @@ CFG = {
     "bot_name": os.environ.get("BOT_NAME", "Skarion Notetaker"),
     "names": os.environ.get("NAMES", ""),  # names and words Whisper should expect, comma separated
     "state_file": os.environ.get("STATE_FILE", "state.json"),
+    "cortex_url": os.environ.get("CORTEX_URL", "").rstrip("/"),
+    "cortex_token": os.environ.get("CORTEX_TOKEN", ""),
+    "cortex_notice": os.environ.get("CORTEX_NOTICE", ""),
 }
 
 
@@ -134,10 +145,10 @@ def without_noise(result):
     return {**result, "segments": kept, "text": " ".join(s["text"].strip() for s in kept)}
 
 
-def call(method, url, body=None, headers=None, timeout=20):
+def call(method, url, body=None, headers=None, timeout=20, opener=urllib.request.urlopen):
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with opener(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -163,18 +174,26 @@ def active_meeting():
     return next((b["native_meeting_id"] for b in bots if b.get("native_meeting_id")), None)
 
 
-def saved_lines(meeting_id):
-    """One meeting's text as [{time, speaker, text}], oldest first, or None if Vexa cannot give it."""
+def spoken(meeting_id):
+    """One meeting's segments that have text, oldest first, or None if Vexa cannot give them."""
     status, data = vexa("GET", f"/transcripts/by-id/{meeting_id}")
     if status != 200:
         return None
     segments = sorted(data.get("segments", []), key=lambda s: s.get("start") or 0)
+    return [s for s in segments if (s.get("text") or "").strip()]
+
+
+def saved_lines(meeting_id):
+    """One meeting's text as [{time, speaker, text}], oldest first, or None if Vexa cannot give it."""
+    segments = spoken(meeting_id)
+    if segments is None:
+        return None
     return [{"time": s.get("absolute_start_time"), "speaker": s.get("speaker") or "Speaker", "text": s["text"].strip()}
-            for s in segments if (s.get("text") or "").strip()]
+            for s in segments]
 
 
-def saved_meetings():
-    """Every meeting that has text, newest first."""
+def all_meetings():
+    """Every meeting Vexa knows of, without their text."""
     found, offset = {}, 0
     while True:
         status, data = vexa("GET", f"/meetings?limit=100&offset={offset}")
@@ -184,9 +203,13 @@ def saved_meetings():
         found.update(new)
         offset += 100
         if len(new) < 100:
-            break
+            return list(found.values())
+
+
+def saved_meetings():
+    """Every meeting that has text, newest first."""
     out = []
-    for m in found.values():
+    for m in all_meetings():
         if not m.get("start_time"):  # the bot never got in
             continue
         lines = saved_lines(m["id"])
@@ -215,6 +238,160 @@ def as_text(lines, minutes_east):
         at = local(x["time"])
         body.append(f"[{at:%H:%M:%S}] {x['speaker']}: {x['text']}" if at else f"{x['speaker']}: {x['text']}")
     return name, "\n".join([head, ""] + body) + "\n"
+
+
+def cortex_on():
+    """Whether finished meetings are sent to Cortex: only with its address, its token and CORTEX_NOTICE=confirmed.
+
+    CORTEX_NOTICE=confirmed is the operator's statement that the people in these meetings are told about, and have
+    authorised, transcription and processing. Without it no meeting leaves the notetaker.
+    """
+    return bool(CFG["cortex_url"] and CFG["cortex_token"]) and CFG["cortex_notice"] == "confirmed"
+
+
+def moment(stamp):
+    """Seconds since 1970 for an ISO time from Vexa (UTC unless it says otherwise), or None."""
+    try:
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def as_vtt(segments, began):
+    """A transcript as WEBVTT with one cue per line, timed from the moment the meeting began."""
+    def number(x):
+        return x if isinstance(x, (int, float)) and math.isfinite(x) else None
+
+    def clean(text):  # one line, and nothing in it can be read as markup or as the next cue
+        return html.escape(" ".join(text.split()), quote=False)
+
+    def stamp(ms):
+        return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
+
+    cues, clock = [], 0.0
+    for s in segments:
+        absolute, start, end = moment(s.get("absolute_start_time")), number(s.get("start")), number(s.get("end"))
+        at = absolute - began if absolute is not None else start if start is not None else clock
+        at = max(0.0, at)
+        length = end - start if start is not None and end is not None and end > start else 1.0
+        clock = at + length
+        first = round(at * 1000)
+        cues.append((first, max(first + 1, round(clock * 1000)),
+                     f"<v {clean(s.get('speaker') or '') or 'Speaker'}>{clean(s['text'])}"))
+    body = [f"{stamp(a)} --> {stamp(b)}\n{said}" for a, b, said in sorted(cues, key=lambda c: c[0])]
+    return "\n\n".join(["WEBVTT"] + body) + "\n"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect must not carry the token elsewhere, or turn a POST into a GET that looks like success."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+def to_cortex(meeting_id, began, segments):
+    """Hand one meeting to Cortex and return the HTTP status."""
+    when = datetime.fromtimestamp(began, timezone.utc)
+    meeting = {"title": f"Teams meeting {when:%Y-%m-%d %H:%M} UTC", "text": as_vtt(segments, began),
+               "participants": [], "kind": "meeting", "consent": True, "occurred": when.isoformat(),
+               "external_id": meeting_id, "source": "notetaker"}
+    headers = {"Authorization": f"Bearer {CFG['cortex_token']}", "Content-Type": "application/json"}
+    return call("POST", CFG["cortex_url"] + "/api/ingest/text", json.dumps(meeting).encode(), headers,
+                timeout=30, opener=urllib.request.build_opener(NoRedirect).open)[0]
+
+
+class Outbox:
+    """Finished meetings on their way to Cortex, and a record on disk of what became of them.
+
+    Only meetings that began after sending was switched on are sent. Starting with it off forgets that time,
+    so meetings held while it is off are never sent later.
+    """
+
+    def __init__(self, path, on):
+        self.path, self.since, self.done = path, None, {}  # done: id -> [began, "sent", "refused" or "empty"]
+        self.seen, self.later = {}, {}  # id -> (lines, unchanged looks) and id -> (not before, gap)
+        try:
+            with open(path) as f:
+                saved = json.load(f)
+            self.since, self.done = saved["since"], saved["done"]
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            pass  # no record, or an unreadable one: start from now
+        if on != (self.since is not None):
+            self.since = time.time() if on else None
+            self._save()
+
+    def _save(self):
+        with open(self.path + ".tmp", "w") as f:
+            json.dump({"since": self.since, "done": self.done}, f)
+        os.replace(self.path + ".tmp", self.path)
+
+    def outcome(self, meeting_id):
+        return self.done.get(str(meeting_id), [None, None])[1]
+
+    def _finish(self, key, began, outcome):
+        self.done[key] = [began, outcome]
+        self.seen.pop(key, None)
+        self.later.pop(key, None)
+        while len(self.done) > REMEMBERED:  # what is forgotten must not be sent again, so move the start line up
+            oldest = min(self.done, key=lambda k: self.done[k][0])
+            self.since = max(self.since, self.done.pop(oldest)[0])
+        self._save()
+
+    def _retry(self, key, now):
+        gap = min(self.later.get(key, (0, LOOK_EVERY / 2))[1] * 2, LONGEST_GAP)
+        self.later[key] = (now + gap, gap)
+
+    def look(self, now=None):
+        """Send every meeting that is finished and whose text has stopped growing."""
+        now = now or time.time()
+        meetings, current = all_meetings(), active_meeting()
+        for m in meetings:
+            key, began = str(m["id"]), moment(m.get("start_time"))
+            if key in self.done or began is None or began <= self.since:
+                continue
+            if current and m.get("native_meeting_id") == current:
+                self.seen.pop(key, None)
+                continue
+            if m.get("status") not in ("completed", "failed") and not m.get("end_time"):
+                continue
+            if now < self.later.get(key, (0, 0))[0]:
+                continue
+            try:
+                self._offer(key, began, now)
+            except Exception as e:  # one odd meeting must not hold up the others
+                self._retry(key, now)
+                print(f"cortex: meeting {key} not sent ({type(e).__name__}), will try again", flush=True)
+
+    def _offer(self, key, began, now):
+        segments = spoken(key)
+        if segments is None:
+            return self._retry(key, now)
+        lines, looks = self.seen.get(key, (None, 0))
+        looks = looks + 1 if lines == len(segments) else 0
+        self.seen[key] = (len(segments), looks)
+        if not segments:
+            if looks >= EMPTY_LOOKS:
+                self._finish(key, began, "empty")
+        elif looks:
+            status = to_cortex(key, began, segments)
+            if 200 <= status < 300:
+                self._finish(key, began, "sent")
+                print(f"cortex: meeting {key} sent", flush=True)
+            elif 400 <= status < 500 and status not in (401, 403, 408, 429):
+                self._finish(key, began, "refused")
+                print(f"cortex: meeting {key} refused ({status})", flush=True)
+            else:
+                self._retry(key, now)
+                print(f"cortex: meeting {key} not sent ({status}), will try again", flush=True)
+
+    def run(self):
+        while True:
+            try:
+                self.look()
+            except Exception as e:  # the type only: a message could carry an address
+                print(f"cortex: could not look for finished meetings ({type(e).__name__})", flush=True)
+            time.sleep(LOOK_EVERY)
 
 
 class Base(BaseHTTPRequestHandler):
@@ -279,9 +456,14 @@ class Panel(Base):
         url = urlsplit(self.path)
         if url.path == "/api/meetings":
             try:
-                return self.reply(200, {"meetings": saved_meetings()})
+                meetings = saved_meetings()
             except RuntimeError as e:
                 return self.reply(502, {"detail": str(e)})
+            outbox = getattr(self.server, "outbox", None)  # only there when sending is on
+            for m in meetings if outbox else []:
+                if outbox.outcome(m["id"]) in ("sent", "refused"):
+                    m["cortex"] = outbox.outcome(m["id"])
+            return self.reply(200, {"meetings": meetings})
         one = re.fullmatch(r"/api/meetings/(\d+)(\.txt)?", url.path)
         if one:
             return self.transcript(one[1], bool(one[2]), url.query)
@@ -371,6 +553,7 @@ PAGE = """<!doctype html>
  #past li{display:flex;flex-wrap:wrap;align-items:baseline;gap:.25rem 1rem;padding:.6rem 0;
   border-top:1px solid color-mix(in srgb,CanvasText 20%,transparent)}
  #past details{flex:1 1 16rem}
+ #past small{flex-basis:100%}
  summary{cursor:pointer}
 </style>
 <h1>Notetaker</h1>
@@ -441,6 +624,11 @@ async function loadSaved() {
     save.textContent = 'Download .txt';
     box.append(title, text);
     item.append(box, save);
+    if (m.cortex) {
+      const note = document.createElement('small');
+      note.textContent = m.cortex === 'sent' ? 'Sent to Cortex' : 'Refused by Cortex';
+      item.append(note);
+    }
     return item;
   }));
 }
@@ -459,13 +647,30 @@ def serve(handler, bind, port, state):
     return server
 
 
+def start_sending(panel):
+    """Start the thread that sends to Cortex, if that is switched on. Nothing here may stop the panel."""
+    on = cortex_on()
+    if CFG["cortex_url"] and CFG["cortex_token"] and not on:
+        print("cortex: nothing is sent. Set CORTEX_NOTICE=confirmed only if the people in your meetings are told "
+              "about, and have authorised, transcription and processing.", flush=True)
+    try:
+        outbox = Outbox(os.path.join(os.path.dirname(CFG["state_file"]), "cortex.json"), on)
+    except OSError as e:
+        print(f"cortex: nothing is sent, its record cannot be written ({type(e).__name__})", flush=True)
+        return
+    if on:
+        panel.outbox = outbox
+        threading.Thread(target=outbox.run, daemon=True).start()
+
+
 def main():
     missing = [k for k in ("vexa_key", "relay_token", "password") if not CFG[k]]
     if missing:
         raise SystemExit("Set VEXA_API_KEY, RELAY_TOKEN and PANEL_PASSWORD. Missing: " + ", ".join(missing))
     state = State(CFG["state_file"])
-    serve(Panel, os.environ.get("PANEL_BIND", "127.0.0.1"), int(os.environ.get("PANEL_PORT", "18500")), state)
+    panel = serve(Panel, os.environ.get("PANEL_BIND", "127.0.0.1"), int(os.environ.get("PANEL_PORT", "18500")), state)
     serve(Relay, os.environ.get("RELAY_BIND", "127.0.0.1"), int(os.environ.get("RELAY_PORT", "18501")), state)
+    start_sending(panel)
     threading.Event().wait()
 
 

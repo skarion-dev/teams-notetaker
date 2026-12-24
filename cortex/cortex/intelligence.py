@@ -1,4 +1,9 @@
-import os, re, json, httpx
+import json
+import os
+import re
+
+import httpx
+
 from .store import norm
 
 
@@ -108,7 +113,7 @@ def analyze(record, segments, history):
             },
         )
         if not isinstance(x, dict):
-            raise ValueError("Invalid model response")
+            raise TypeError("Invalid model response")
         if isinstance(x.get("summary"), str):
             summaries.append(x["summary"][:3000])
         if x.get("classification") in (
@@ -122,7 +127,11 @@ def analyze(record, segments, history):
             classes.append(x["classification"])
         for key in ("translations", "commitments", "decisions", "concerns"):
             for row in x.get(key, []) if isinstance(x.get(key), list) else []:
-                if not isinstance(row, dict) or row.get("segment_id") not in evidence:
+                if (
+                    not isinstance(row, dict)
+                    or not isinstance(row.get("segment_id"), str)
+                    or row["segment_id"] not in evidence
+                ):
                     continue
                 if key != "translations" and (
                     not isinstance(row.get("quote"), str)
@@ -200,5 +209,5 @@ def rerank(question, ranked):
                 [(cosine(v), h) for v, h in zip(vectors[1:], rows)], key=lambda x: x[0], reverse=True
             )[:15]
         ]
-    except Exception:
+    except Exception:  # noqa: BLE001 - the semantic reranker is optional
         return [h for score, h in ranked[:15] if score > 0]

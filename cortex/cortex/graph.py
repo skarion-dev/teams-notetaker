@@ -1,9 +1,14 @@
 """Opt-in Microsoft Graph polling. Does not join or initiate recording."""
 
-import os, time, uuid
-from datetime import datetime, timezone, timedelta
-from urllib.parse import urlsplit, quote
+import os
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from urllib.parse import quote, urlsplit
+
 import httpx
+
 from . import store
 
 BASE = "https://graph.microsoft.com/v1.0"
@@ -91,8 +96,8 @@ def safe_error(e):
 
 
 def existing(source, ext):
-    with store.db() as c:
-        return c.execute("SELECT id FROM communications WHERE source=? AND external_id=?", (source, ext)).fetchone()
+    """True if already imported, or deleted here and so not to be imported again."""
+    return store.known(source, ext)
 
 
 def sync_artifacts(g, user, start, end, adhoc=False):
@@ -126,7 +131,7 @@ def sync_artifacts(g, user, start, end, adhoc=False):
                         for p in roster
                     ]
                     people = [p for p in people if p]
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
                     log(scope, "metadata_error", safe_error(e))
             response = g.get(t["transcriptContentUrl"], accept="text/vtt")
             if len(response.content) > 10 * 1024 * 1024:
@@ -145,6 +150,8 @@ def sync_artifacts(g, user, start, end, adhoc=False):
                 original=text,
                 actor="graph",
             )
+            if cid is None:  # deleted while downloading
+                continue
             count += int(created)
             # Preserve provider artifact identifiers, not raw Graph payloads or join URLs.
             with store.db() as c:
@@ -152,7 +159,7 @@ def sync_artifacts(g, user, start, end, adhoc=False):
                     "INSERT OR REPLACE INTO artifacts(communication_id,provider_parent,provider_artifact,organizer) VALUES(?,?,?,?)",
                     (cid, parent, t["id"], user),
                 )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
             errors += 1
             log(scope, "artifact_error", safe_error(e))
     log(scope, "partial" if errors else "ok", f"{count} imported; {errors} errors")
@@ -169,16 +176,9 @@ def sync_recordings(g, user, start, end):
             if existing("graph_meeting_recording", ext):
                 continue
             url = g.url(t["recordingContentUrl"])
-            cap = int(os.getenv("CORTEX_MAX_UPLOAD_MB", "250")) * 1024 * 1024
-            data = bytearray()
             with g.http.stream("GET", url, headers={"Authorization": "Bearer " + g.token}, timeout=120) as r:
                 r.raise_for_status()
-                for chunk in r.iter_bytes():
-                    if len(data) + len(chunk) > cap:
-                        raise ValueError("Recording size cap")
-                    data.extend(chunk)
-            if not data:
-                raise ValueError("Empty recording")
+                staged = store.stage(r.iter_bytes(), store.upload_limit())
             cid, new = store.ingest(
                 source="graph_meeting_recording",
                 external_id=ext,
@@ -186,17 +186,19 @@ def sync_recordings(g, user, start, end):
                 kind="meetings",
                 consent="native_policy",
                 occurred=t.get("createdDateTime"),
-                media_bytes=bytes(data),
+                media_path=staged,
                 extension=".mp4",
                 actor="graph",
             )
+            if cid is None:
+                continue
             with store.db() as c:
                 c.execute(
                     "INSERT OR REPLACE INTO artifacts(communication_id,provider_parent,provider_artifact,organizer) VALUES(?,?,?,?)",
                     (cid, parent, t["id"], user),
                 )
             count += int(new)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
             errors += 1
             log("recordings", "artifact_error", safe_error(e))
     log("recordings", "partial" if errors else "ok", f"{count} imported; {errors} errors")
@@ -225,6 +227,7 @@ def sync_calls(g, user, start, end):
 def sync_mail(g, user, start):
     # Opt-in dedicated business mailboxes only. No attachments or personal mailbox discovery.
     count = 0
+    errors = 0
     for m in g.pages(
         f"/users/{user}/messages",
         {
@@ -284,9 +287,10 @@ def sync_mail(g, user, start):
                 actor="graph",
             )
             count += int(new)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
+            errors += 1
             log("mail", "artifact_error", safe_error(e))
-    log("mail", "ok", f"{count} imported; inspect individual error rows")
+    log("mail", "partial" if errors else "ok", f"{count} imported; {errors} errors")
 
 
 def run_once(g=None):
@@ -295,28 +299,28 @@ def run_once(g=None):
     users = approved()
     if not users:
         raise RuntimeError("No approved Graph users")
-    end = datetime.now(timezone.utc)
+    end = datetime.now(UTC)
     start = iso(end - timedelta(days=min(29, max(1, int(os.getenv("GRAPH_LOOKBACK_DAYS", "7"))))))
     end = iso(end)
     own = g is None
     g = g or Graph()
     try:
         for user in users:
-            actions = [("meetings", lambda: sync_artifacts(g, user, start, end))]
+            actions = [("meetings", partial(sync_artifacts, g, user, start, end))]
             if flag("GRAPH_RECORDINGS"):
-                actions.append(("recordings", lambda: sync_recordings(g, user, start, end)))
+                actions.append(("recordings", partial(sync_recordings, g, user, start, end)))
             if flag("GRAPH_CALL_RECORDS"):
-                actions.append(("call_records", lambda: sync_calls(g, user, start, end)))
+                actions.append(("call_records", partial(sync_calls, g, user, start, end)))
             if flag("GRAPH_ADHOC"):
-                actions.append(("adhoc", lambda: sync_artifacts(g, user, start, end, True)))
+                actions.append(("adhoc", partial(sync_artifacts, g, user, start, end, True)))
             if flag("GRAPH_EMAIL") and user in [
                 guid(x.strip()) for x in os.getenv("GRAPH_APPROVED_MAILBOX_IDS", "").split(",") if x.strip()
             ]:
-                actions.append(("mail", lambda: sync_mail(g, user, start)))
+                actions.append(("mail", partial(sync_mail, g, user, start)))
             for scope, action in actions:
                 try:
                     action()
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
                     log(scope, "error", safe_error(e))
     finally:
         if own:
@@ -336,7 +340,7 @@ def main():
     while True:
         try:
             run_once()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - recorded; the sync carries on
             log("graph", "error", safe_error(e))
             print("Graph sync failed:", safe_error(e), flush=True)
         if args.once:

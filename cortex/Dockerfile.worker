@@ -5,7 +5,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1
 COPY requirements.txt requirements-ml.txt ./
 RUN pip install --no-cache-dir -r requirements.txt -r requirements-ml.txt
 COPY cortex ./cortex
-RUN useradd -m cortex && mkdir /data && chown cortex:cortex /data
+COPY scripts ./scripts
+# The volumes take their ownership from these folders.
+RUN useradd -m cortex && mkdir /data /home/cortex/.cache && chown cortex:cortex /data /home/cortex/.cache
 USER cortex
 ENV CORTEX_DATA=/data
 CMD ["python","-m","cortex.worker"]

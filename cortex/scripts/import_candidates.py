@@ -1,6 +1,8 @@
 """Import authorized CSV: id,name,email,aliases (pipe separated),owner."""
 
-import csv, sys
+import csv
+import sys
+
 from cortex import store
 
 store.init()

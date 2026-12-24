@@ -9,7 +9,32 @@ x-common: &common
     driver: json-file
     options: {max-size: "10m", max-file: "3"}
 
+# Cortex runs only with COMPOSE_PROFILES=cortex in .env. Its data stays in the volume when it is turned off.
+x-cortex: &cortex
+  <<: *common
+  profiles: [cortex]
+  image: teams-notetaker-cortex
+  mem_limit: 256m
+  cpus: 1
+  volumes: [cortex-data:/data]
+  environment:
+    CORTEX_ADMIN_TOKEN: ${CORTEX_ADMIN_TOKEN:-}
+    CORTEX_INGEST_TOKEN: ${CORTEX_INGEST_TOKEN:-}
+    CORTEX_DATA: /data
+    CORTEX_LLM_URL: ${CORTEX_LLM_URL:-http://127.0.0.1:11434}
+    CORTEX_LLM_MODEL: ${CORTEX_LLM_MODEL:-}
+
 services:
+  cortex-api:
+    <<: *cortex
+    build: ../cortex  # the plain Dockerfile: text only, no speech or ML packages
+    ports: ["127.0.0.1:18600:8000"]  # only to the server itself
+
+  cortex-worker:
+    <<: *cortex
+    pull_policy: never  # the image cortex-api builds
+    command: [python, -m, cortex.worker]
+
   postgres:
     <<: *common
     image: postgres:17-alpine
@@ -75,6 +100,11 @@ services:
       PANEL_PASSWORD: ${PANEL_PASSWORD}
       STATE_FILE: /data/state.json
       NAMES: ${NAMES:-}  # names and words to listen for, e.g. your company and your team
+      # Sending finished meetings to Cortex: off unless all three have a value (see cortex_on in notetaker.py).
+      # With the cortex profile on, the address and token are those of the Cortex above unless .env says otherwise.
+      CORTEX_URL: ${CORTEX_URL:-${COMPOSE_PROFILES:+http://cortex-api:8000}}
+      CORTEX_TOKEN: ${CORTEX_TOKEN:-${COMPOSE_PROFILES:+${CORTEX_INGEST_TOKEN:-}}}
+      CORTEX_NOTICE: ${CORTEX_NOTICE:-}
       PANEL_BIND: 0.0.0.0
       RELAY_BIND: 0.0.0.0
     ports: ["127.0.0.1:18500:18500"]  # the only published port, and only to the server itself
@@ -82,4 +112,4 @@ services:
       - ../notetaker.py:/app/notetaker.py:ro
       - panel:/data
 
-volumes: {pgdata: {}, models: {}, state: {}, panel: {}}
+volumes: {pgdata: {}, models: {}, state: {}, panel: {}, cortex-data: {}}

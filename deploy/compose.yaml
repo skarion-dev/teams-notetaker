@@ -1,0 +1,85 @@
+name: teams-notetaker
+
+# This server also runs production databases, so every container here is
+# memory-capped and is the first to be killed if the machine runs short.
+x-common: &common
+  restart: unless-stopped
+  oom_score_adj: 900
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  postgres:
+    <<: *common
+    image: postgres:17-alpine
+    mem_limit: 256m
+    environment:
+      POSTGRES_DB: vexa
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -d, vexa]
+      interval: 5s
+      retries: 30
+
+  whisper:
+    <<: *common
+    image: fedirz/faster-whisper-server:latest-cpu@sha256:760e5e43d427dc6cfbbc4731934b908b7de9c7e6d5309c6a1f0c8c923a5b6030
+    mem_limit: 1500m
+    cpus: 4
+    environment:
+      WHISPER__MODEL: ${WHISPER_MODEL}
+      WHISPER__INFERENCE_DEVICE: cpu
+      WHISPER__COMPUTE_TYPE: int8  # without this it loads full-size weights and runs out of memory
+      WHISPER__TTL: "-1"
+      OMP_NUM_THREADS: "4"
+      ENABLE_UI: "false"
+    volumes: [models:/root/.cache/huggingface]
+
+  vexa:
+    <<: *common
+    image: teams-notetaker-vexa:v012-teams-fix
+    build: {context: ., dockerfile: vexa.Dockerfile}  # adds teams-fix.js
+    mem_limit: 2500m
+    cpus: 4
+    shm_size: 1g
+    security_opt: ["seccomp=./seccomp-userns.json"]  # Vexa's profile, needed for the bot browser's sandbox
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: vexa
+      DB_USER: postgres
+      DB_PASSWORD: ${DB_PASSWORD}
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
+      ADMIN_API_TOKEN: ${ADMIN_TOKEN}
+      INTERNAL_API_SECRET: ${INTERNAL_API_SECRET}
+      TRANSCRIPTION_SERVICE_URL: http://notetaker:18501  # the pause relay, then Whisper
+      TRANSCRIPTION_SERVICE_TOKEN: ${RELAY_TOKEN}
+      BOT_SPEAKER_SUBMIT_INTERVAL_SEC: "4"  # Vexa's 2 s asks more of the speech model than this server can give
+    volumes: [state:/var/lib/vexa/state]
+
+  notetaker:
+    <<: *common
+    image: python:3.13-alpine
+    mem_limit: 128m
+    command: [python, -u, /app/notetaker.py]
+    environment:
+      VEXA_URL: http://vexa:8056
+      VEXA_API_KEY: ${VEXA_API_KEY}
+      WHISPER_URL: http://whisper:8000
+      RELAY_TOKEN: ${RELAY_TOKEN}
+      PANEL_PASSWORD: ${PANEL_PASSWORD}
+      STATE_FILE: /data/state.json
+      NAMES: ${NAMES:-}  # names and words to listen for, e.g. your company and your team
+      PANEL_BIND: 0.0.0.0
+      RELAY_BIND: 0.0.0.0
+    ports: ["127.0.0.1:18500:18500"]  # the only published port, and only to the server itself
+    volumes:
+      - ../notetaker.py:/app/notetaker.py:ro
+      - panel:/data
+
+volumes: {pgdata: {}, models: {}, state: {}, panel: {}}

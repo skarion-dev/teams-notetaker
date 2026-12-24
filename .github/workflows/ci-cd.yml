@@ -1,0 +1,55 @@
+name: CI/CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13" # what the server runs
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Panel, relay and deploy tests
+        run: python -m unittest -v
+      - name: Bot patch tests
+        run: node --test deploy/test_teams_patch.cjs
+      - name: Scripts and compose file parse
+        run: |
+          for f in deploy/*.js deploy/*.cjs; do node --check "$f"; done
+          for f in deploy/*.sh; do sh -n "$f"; done
+          docker compose -f deploy/compose.yaml config --quiet
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Put it on the server
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "::error::The DEPLOY_SSH_KEY secret is not set. See 'Deploy from GitHub' in README.md."
+            exit 1
+          fi
+          install -m 600 /dev/null key
+          printf '%s\n' "$DEPLOY_SSH_KEY" > key
+          git archive HEAD notetaker.py deploy |
+            ssh -i key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=deploy/known_hosts \
+              ubuntu@40.160.139.188 deploy

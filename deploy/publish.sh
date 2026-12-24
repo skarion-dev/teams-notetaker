@@ -9,6 +9,8 @@ repo=skarion-dev/teams-notetaker
 server=ubuntu@40.160.139.188
 helper=rianul-amin # the everyday account, given push access
 
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"; gh auth switch --user "$helper" >/dev/null 2>&1 || true' EXIT # leave gh as it was
 gh auth switch --user skarion-dev >/dev/null 2>&1 || true
 [ "$(gh api user --jq .login)" = skarion-dev ] || {
   echo "Sign in as skarion-dev first: gh auth login --web --git-protocol https --scopes workflow" >&2
@@ -16,13 +18,16 @@ gh auth switch --user skarion-dev >/dev/null 2>&1 || true
 }
 
 gh repo view "$repo" >/dev/null 2>&1 || gh repo create "$repo" --private
-gh api -X PUT "repos/$repo/collaborators/$helper" -f permission=push >/dev/null
+gh api -X PUT "repos/$repo/collaborators/$helper" >/dev/null
 
-dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
 ssh-keygen -q -t ed25519 -N '' -C github-actions-notetaker -f "$dir/key"
 printf 'restrict,command="sh /home/ubuntu/teams-notetaker/deploy/ci-deploy.sh" %s\n' "$(cat "$dir/key.pub")" |
-  ssh "$server" 'sed -i "/ github-actions-notetaker$/d" ~/.ssh/authorized_keys && cat >> ~/.ssh/authorized_keys'
+  ssh "$server" 'set -e
+    keys=$HOME/.ssh/authorized_keys
+    cp -p "$keys" "$keys.before-ci"
+    sed -i "/ github-actions-notetaker$/d" "$keys"
+    [ -z "$(tail -c1 "$keys")" ] || echo >>"$keys" # never glue the new key onto the line before it
+    cat >>"$keys"'
 gh secret set DEPLOY_SSH_KEY --repo "$repo" <"$dir/key"
 
 git remote get-url origin >/dev/null 2>&1 || git remote add origin "https://github.com/$repo.git"

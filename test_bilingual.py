@@ -1,6 +1,7 @@
 """deploy/bilingual.py with the models and Vexa stood in for."""
 import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import unittest
@@ -101,6 +102,16 @@ class Finished(unittest.TestCase):
         self.look(600, works=False)
         self.assertEqual(self.ran, ["7"] * 3)
         self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_meeting_deleted_while_being_rewritten_is_not_brought_back(self):
+        def rewrite(*_):
+            shutil.rmtree(self.folder)
+            return [{"time": "2026-12-24T17:37:32Z", "speaker": "A", "text": "x"}]
+
+        with mock.patch.multiple(b, utterances=lambda folder: [(0, 1, None)], rewrite=rewrite,
+                                 detector=lambda: None, who_spoke=lambda number: []):
+            b.meeting("7")
+        self.assertFalse(os.path.exists(os.path.join(b.DATA, "transcripts", "7.json")))
 
     def test_never_keeps_audio_longer_than_a_day(self):
         self.look(25 * 3600)

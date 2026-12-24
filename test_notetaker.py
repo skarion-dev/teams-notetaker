@@ -45,6 +45,7 @@ def said(second, speaker, text):
 
 class Vexa(n.Base):
     bots, calls, calendars, planned = [], [], [], []
+    deleted, going = set(), set()  # meetings whose text is gone, and ones not over yet
     meetings = [{"id": 1, "start_time": "2026-12-23T10:00:00Z"},
                 {"id": 2, "start_time": "2026-12-24T17:37:16Z"},
                 {"id": 3, "start_time": "2026-12-24T18:00:00Z"},  # got in, nobody spoke
@@ -65,7 +66,7 @@ class Vexa(n.Base):
             return self.reply(200, {"meetings": self.meetings})
         if self.path.startswith("/transcripts/by-id/"):
             number = int(self.path.rsplit("/", 1)[1])
-            if number not in self.texts:
+            if number not in self.texts or number in self.deleted:
                 return self.reply(404, {"detail": "not found"})
             return self.reply(200, {"segments": self.texts[number]})
         self.reply(200, {"segments": [{"speaker": "A", "text": "hello", "completed": True}]})
@@ -86,6 +87,9 @@ class Vexa(n.Base):
         if self.path.startswith("/user/calendars/"):
             self.calendars.clear()
         elif self.path.startswith("/meetings/"):
+            if int(self.path.rsplit("/", 1)[1]) in self.going:
+                return self.reply(409, {"detail": "not over"})
+            self.deleted.add(int(self.path.rsplit("/", 1)[1]))
             self.planned[:] = [m for m in self.planned if m["id"] != int(self.path.rsplit("/", 1)[1])]
         else:
             self.bots.clear()
@@ -116,7 +120,7 @@ class Tests(unittest.TestCase):
         urls = [f"http://127.0.0.1:{s.server_port}" for s in self.servers]
         n.CFG.update(vexa=urls[0], whisper=urls[1], vexa_key="k", relay_token="t", user="u", password="p")
         self.panel, self.relay = urls[2], urls[3]
-        for kept in (Vexa.bots, Vexa.calls, Vexa.calendars, Vexa.planned):
+        for kept in (Vexa.bots, Vexa.calls, Vexa.calendars, Vexa.planned, Vexa.deleted, Vexa.going):
             kept.clear()
         Whisper.hits, Whisper.meanwhile = 0, None
 
@@ -190,6 +194,33 @@ class Tests(unittest.TestCase):
         self.assertIn(line["text"], self.ui("GET", "/api/meetings/2.txt?tz=0")[1].decode())
         listed = {m["id"]: m for m in json.loads(self.ui("GET", "/api/meetings")[1])["meetings"]}
         self.assertEqual((listed[2]["lines"], listed[2]["pending"]), (1, False))
+
+    def copies(self, meeting_id):
+        """Give a meeting a rewritten transcript and kept audio, and say where they are."""
+        os.makedirs(os.path.join(self.data, "transcripts"), exist_ok=True)
+        with open(n.final_path(meeting_id), "w", encoding="utf-8") as f:
+            json.dump([{"time": "2026-12-24T17:37:32Z", "speaker": "A", "text": "x"}], f)
+        audio = os.path.join(self.data, "audio", str(meeting_id))
+        os.makedirs(audio)
+        return n.final_path(meeting_id), audio
+
+    def test_deleting_a_transcript_removes_every_copy(self):
+        final, audio = self.copies(2)
+        self.assertEqual(self.ui("POST", "/api/meetings/2/delete", csrf=False)[0], 403)
+        self.assertEqual(self.ui("POST", "/api/meetings/2/delete", password="wrong")[0], 401)
+        self.assertEqual(Vexa.calls, [])
+        self.assertEqual(self.ui("POST", "/api/meetings/2/delete")[0], 200)
+        self.assertEqual(Vexa.calls[-1][:2], ("DELETE", "/meetings/2"))
+        self.assertEqual((os.path.exists(final), os.path.exists(audio)), (False, False))
+        status, raw = self.ui("GET", "/api/meetings")
+        self.assertEqual((status, [m["id"] for m in json.loads(raw)["meetings"]]), (200, [1]))  # the rest still load
+        self.assertEqual(self.ui("GET", "/api/meetings/2")[0], 404)
+
+    def test_a_meeting_still_going_on_is_not_deleted(self):
+        final, audio = self.copies(2)
+        Vexa.going.add(2)
+        self.assertEqual(self.ui("POST", "/api/meetings/2/delete")[0], 409)
+        self.assertEqual((os.path.exists(final), os.path.exists(audio)), (True, True))
 
     def test_meeting_still_to_be_checked_is_listed_even_with_no_lines(self):
         os.makedirs(os.path.join(self.data, "audio", "3"))  # all Bangla: the English model may hear nothing

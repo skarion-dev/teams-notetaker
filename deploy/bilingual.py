@@ -197,11 +197,14 @@ def peak_memory():
 def meeting(meeting_id):
     """Rewrite one meeting's transcript, if it needs it."""
     begun = time.monotonic()
-    spoken = utterances(os.path.join(DATA, "audio", meeting_id))
+    folder = os.path.join(DATA, "audio", meeting_id)
+    spoken = utterances(folder)
     lines = rewrite(spoken, detector(), transcriber, who_spoke(meeting_id)) if spoken else None
     seconds = sum(end - start for start, end, _ in spoken)
     if not lines:
         print(f"meeting {meeting_id}: no Bangla in {seconds:.0f} s of speech, the live transcript stays", flush=True)
+        return
+    if not os.path.isdir(folder):  # deleted from the panel while this was at work
         return
     os.makedirs(os.path.join(DATA, "transcripts"), exist_ok=True)
     path = os.path.join(DATA, "transcripts", f"{meeting_id}.json")
@@ -217,8 +220,11 @@ def waiting(now):
     root = os.path.join(DATA, "audio")
     for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
         folder = os.path.join(root, name)
-        newest = max([os.path.getmtime(os.path.join(folder, f)) for f in os.listdir(folder)]
-                     or [os.path.getmtime(folder)])
+        try:
+            newest = max([os.path.getmtime(os.path.join(folder, f)) for f in os.listdir(folder)]
+                         or [os.path.getmtime(folder)])
+        except FileNotFoundError:  # deleted from the panel just now
+            continue
         if now - newest >= QUIET:
             yield name, folder, now - newest
 
@@ -233,6 +239,8 @@ def look(now, run=attempt):
         if age < KEEP:
             if busy():
                 return
+            if not os.path.isdir(folder):  # deleted from the panel meanwhile
+                continue
             note = os.path.join(folder, "tries")
             tries = 0
             if os.path.exists(note):

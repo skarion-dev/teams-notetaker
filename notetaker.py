@@ -5,6 +5,7 @@ Vexa has no pause, so this also sits between Vexa and Whisper as a relay:
 while paused, audio gets an empty reply and never reaches Whisper.
 The relay also keeps the meeting's audio for deploy/bilingual.py, which rewrites
 the transcript in Bangla and English after the meeting and then deletes it.
+Given a calendar's ICS link, Vexa joins its meetings by itself; the panel follows along.
 """
 import array
 import base64
@@ -50,11 +51,13 @@ class State:
         self.path, self.lock = path, threading.Lock()
         self.paused_since, self.pauses, self.meeting, self.last_audio = None, [], None, None
         self.meeting_id = None  # Vexa's number for this visit; a link can be joined more than once
+        self.live = False  # whether that visit is still going
         if os.path.exists(path):
             with open(path) as f:
                 saved = json.load(f)
             self.paused_since, self.pauses, self.meeting = saved["paused_since"], saved["pauses"], saved["meeting"]
             self.meeting_id = saved.get("meeting_id")
+            self.live = self.meeting_id is not None
 
     def _save(self):
         with open(self.path + ".tmp", "w") as f:
@@ -78,7 +81,21 @@ class State:
     def reset(self, meeting, meeting_id=None):
         with self.lock:
             self.paused_since, self.pauses, self.meeting, self.meeting_id = None, [], meeting, meeting_id
+            self.live = meeting_id is not None
             self._save()
+
+    def follow(self, meeting, meeting_id):
+        """The bot that is running, however it was started. A pause lasts until a different meeting begins."""
+        with self.lock:
+            if meeting_id is None:
+                return
+            self.live = True
+            if meeting_id != self.meeting_id:
+                self.paused_since, self.pauses, self.meeting, self.meeting_id = None, [], meeting, meeting_id
+                self._save()
+
+    def ended(self):
+        self.live = False
 
 
 def audio_seconds(body):
@@ -242,13 +259,87 @@ def vexa(method, path, payload=None):
         return status, {"detail": raw[:200].decode(errors="replace")}
 
 
-def active_meeting():
-    """Meeting id of the running Teams bot, or None. Raises if Vexa can't say."""
+def running_bot():
+    """Vexa's record of the bot that is running, or None. Raises if Vexa can't say."""
     status, data = vexa("GET", "/bots/status")
     if status != 200:
         raise RuntimeError(data.get("detail", f"Vexa answered {status}"))
     bots = data.get("running_bots", data.get("running", []))
-    return next((b["native_meeting_id"] for b in bots if b.get("native_meeting_id")), None)
+    return next((b for b in bots if b.get("native_meeting_id")), None)
+
+
+def active_meeting():
+    """Meeting link id of the running bot, or None. Raises if Vexa can't say."""
+    bot = running_bot()
+    return bot["native_meeting_id"] if bot else None
+
+
+def follow(state):
+    """Note which meeting the bot is in. Calendar meetings are joined without anyone touching the panel."""
+    try:
+        bot = running_bot()
+    except RuntimeError:
+        return
+    if bot:
+        state.follow(bot["native_meeting_id"], bot.get("id"))
+    else:
+        state.ended()
+
+
+def watch(state, every=5):
+    while True:
+        follow(state)
+        time.sleep(every)
+
+
+def vexa_or_raise(method, path, payload=None):
+    status, data = vexa(method, path, payload)
+    if status >= 300:
+        raise RuntimeError(str(data.get("detail") or f"Vexa answered {status}"))
+    return data
+
+
+def planned_meetings():
+    """Meetings Vexa means to join, soonest first."""
+    rows = vexa_or_raise("GET", "/meetings?status=scheduled&limit=100").get("meetings", [])
+    return sorted((m for m in rows if m.get("status") == "scheduled"),
+                  key=lambda m: (m.get("data") or {}).get("scheduled_at") or "")
+
+
+def calendar_status():
+    """Whether a calendar is connected, when it was last read, and the next meetings it will join."""
+    calendars = vexa_or_raise("GET", "/user/calendars").get("calendars", [])
+    if not calendars:
+        return {"on": False}
+    stamp = vexa_or_raise("GET", "/user/calendar/sync")
+    upcoming = [{"time": (m.get("data") or {}).get("scheduled_at"), "title": (m.get("data") or {}).get("title")}
+                for m in planned_meetings()
+                if m.get("native_meeting_id") and (m.get("data") or {}).get("auto_join") is not False]
+    return {"on": True, "link": calendars[0].get("ics_url_masked"), "checked": stamp.get("last_sync"),
+            "error": stamp.get("last_error"), "next": upcoming[:8]}
+
+
+def calendar_on(url):
+    """Have Vexa join the meetings in this calendar. Returns an error to show, or None."""
+    url = url.strip()
+    if url.startswith("webcal://"):
+        url = "https://" + url[len("webcal://"):]
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        return "Paste the calendar's ICS link. It starts with https:// or webcal://."
+    calendar_off()  # one calendar at a time
+    vexa_or_raise("POST", "/user/calendars",
+                  {"name": "Calendar", "ics_url": url, "auto_join": True, "bot_name": CFG["bot_name"]})
+    vexa("POST", "/user/calendar/sync")  # read it now; if that fails, Vexa tries again by itself
+    return None
+
+
+def calendar_off():
+    """Forget the calendar, and the joins already planned from it, which would otherwise still happen."""
+    for calendar in vexa_or_raise("GET", "/user/calendars").get("calendars", []):
+        vexa_or_raise("DELETE", f"/user/calendars/{quote(str(calendar['id']), safe='')}")
+    for meeting in planned_meetings():
+        vexa_or_raise("DELETE", f"/meetings/{int(meeting['id'])}")
 
 
 def saved_lines(meeting_id):
@@ -355,7 +446,7 @@ class Relay(Base):
 
 
     def keep(self, body, arrived, state):
-        recorder, meeting_id = self.server.recorder, state.meeting_id
+        recorder, meeting_id = self.server.recorder, state.meeting_id if state.live else None
         pcm = pcm_of(body) if recorder and meeting_id else None
         if not pcm:
             return
@@ -383,6 +474,11 @@ class Panel(Base):
         if self.path == "/":
             return self.reply(200, PAGE.encode(), "text/html; charset=utf-8")
         url = urlsplit(self.path)
+        if url.path == "/api/calendar":
+            try:
+                return self.reply(200, calendar_status())
+            except RuntimeError as e:
+                return self.reply(502, {"detail": str(e)})
         if url.path == "/api/meetings":
             try:
                 return self.reply(200, {"meetings": saved_meetings()})
@@ -408,6 +504,22 @@ class Panel(Base):
                                    for s in data.get("segments", [])]
         self.reply(200, out)
 
+    def calendar(self, raw):
+        try:
+            if self.path == "/api/calendar/off":
+                calendar_off()
+            else:
+                try:
+                    url = str(json.loads(raw).get("url", ""))
+                except (ValueError, AttributeError):
+                    url = ""
+                problem = calendar_on(url)
+                if problem:
+                    return self.reply(400, {"detail": problem})
+        except RuntimeError as e:
+            return self.reply(502, {"detail": str(e)})
+        self.reply(200, {"ok": True})
+
     def transcript(self, meeting_id, download, query):
         lines = saved_lines(meeting_id)
         if lines is None:
@@ -429,11 +541,14 @@ class Panel(Base):
             return self.reply(403, {"detail": "forbidden"})
         state, raw = self.server.state, self.body()
         if self.path == "/api/pause":
+            follow(state)  # a pause belongs to the meeting running now, even one just joined from the calendar
             state.pause()
             return self.reply(200, {"ok": True})
         if self.path == "/api/resume":
             state.resume()
             return self.reply(200, {"ok": True})
+        if self.path in ("/api/calendar", "/api/calendar/off"):
+            return self.calendar(raw)
         try:
             current = active_meeting()
         except RuntimeError as e:
@@ -490,6 +605,20 @@ PAGE = """<!doctype html>
 </div>
 <p id="status" role="status"></p><p id="msg" role="alert"></p>
 <div id="log"></div>
+<h2>Join meetings automatically</h2>
+<div id="cal-setup" hidden>
+ <p>Paste your calendar&rsquo;s ICS link, and the notetaker joins every meeting in it that has a meeting link.
+ In Outlook on the web: Settings, Calendar, Shared calendars, Publish a calendar, choose
+ &ldquo;Can view all details&rdquo;, Publish, then copy the ICS link.</p>
+ <label for="cal-url">Calendar link (keep it private: anyone with it can read your calendar)</label>
+ <input id="cal-url" type="password" autocomplete="off" placeholder="https://outlook.office365.com/...calendar.ics">
+ <button id="cal-on">Turn on</button>
+</div>
+<div id="cal-running" hidden>
+ <p id="cal-state"></p>
+ <ul id="cal-next"></ul>
+ <button id="cal-off">Turn off</button>
+</div>
 <h2>Saved transcripts</h2>
 <p id="past-note">Loading&hellip;</p>
 <ul id="past"></ul>
@@ -501,6 +630,8 @@ async function post(path, body) {
   if (!r.ok) $('msg').textContent = String((await r.json()).detail || r.status);
   refresh();
   loadSaved();
+  loadCalendar();
+  return r.ok;
 }
 function line(x) {
   const p = document.createElement('p');
@@ -551,6 +682,28 @@ async function loadSaved() {
     return item;
   }));
 }
+async function loadCalendar() {
+  const r = await fetch('/api/calendar');
+  if (!r.ok) return;
+  const c = await r.json();
+  $('cal-setup').hidden = c.on;
+  $('cal-running').hidden = !c.on;
+  if (!c.on) return;
+  const when = t => new Date(t).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
+  $('cal-state').textContent = `On, reading ${c.link}. ` + (c.error ? 'Problem: ' + c.error
+    : !c.checked ? 'Not read yet.'
+    : `Last read ${when(c.checked)}. ` + (c.next.length ? 'Next to join:' : 'No coming meetings with a link.'));
+  $('cal-next').replaceChildren(...c.next.map(m => {
+    const item = document.createElement('li');
+    item.textContent = `${when(m.time)} \u00b7 ${m.title || 'Meeting'}`;
+    return item;
+  }));
+}
+$('cal-on').onclick = async () => {
+  if (await post('/api/calendar', {url: $('cal-url').value})) $('cal-url').value = '';
+};
+$('cal-off').onclick = () => post('/api/calendar/off');
+loadCalendar(); setInterval(loadCalendar, 30000);
 $('join').onclick = () => post('/api/join', {meeting_url: $('url').value});
 for (const a of ['pause','resume','leave']) $(a).onclick = () => post('/api/' + a);
 refresh(); setInterval(refresh, 3000);
@@ -575,6 +728,7 @@ def main():
     recorder = Recorder(CFG["data_dir"]) if CFG["data_dir"] else None
     serve(Relay, os.environ.get("RELAY_BIND", "127.0.0.1"), int(os.environ.get("RELAY_PORT", "18501")), state,
           recorder)
+    threading.Thread(target=watch, args=(state,), daemon=True).start()
     threading.Event().wait()
 
 

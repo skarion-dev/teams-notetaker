@@ -41,7 +41,7 @@ def said(second, speaker, text):
 
 
 class Vexa(n.Base):
-    bots, calls = [], []
+    bots, calls, calendars, planned = [], [], [], []
     meetings = [{"id": 1, "start_time": "2026-12-23T10:00:00Z"},
                 {"id": 2, "start_time": "2026-12-24T17:37:16Z"},
                 {"id": 3, "start_time": "2026-12-24T18:00:00Z"},  # got in, nobody spoke
@@ -52,6 +52,12 @@ class Vexa(n.Base):
     def do_GET(self):
         if self.path == "/bots/status":
             return self.reply(200, {"running_bots": self.bots})
+        if self.path == "/user/calendars":
+            return self.reply(200, {"calendars": self.calendars})
+        if self.path == "/user/calendar/sync":
+            return self.reply(200, {"last_sync": "2026-12-25T01:00:00+00:00", "last_error": None})
+        if self.path.startswith("/meetings?status=scheduled"):
+            return self.reply(200, {"meetings": self.planned})
         if self.path.startswith("/meetings?"):
             return self.reply(200, {"meetings": self.meetings})
         if self.path.startswith("/transcripts/by-id/"):
@@ -62,13 +68,24 @@ class Vexa(n.Base):
         self.reply(200, {"segments": [{"speaker": "A", "text": "hello", "completed": True}]})
 
     def do_POST(self):
-        self.calls.append(("POST", self.path, json.loads(self.body())))
-        self.bots.append({"native_meeting_id": "19:meeting_x@thread.v2"})
+        payload = json.loads(self.body() or b"null")
+        self.calls.append(("POST", self.path, payload))
+        if self.path == "/user/calendars":
+            self.calendars.append({"id": "c1", "ics_url_masked": "outlook.office365.com/\u2026.ics"})
+            return self.reply(201, self.calendars[-1])
+        if self.path != "/bots":
+            return self.reply(200, {})
+        self.bots.append({"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"})
         self.reply(201, {"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"})
 
     def do_DELETE(self):
         self.calls.append(("DELETE", self.path, None))
-        self.bots.clear()
+        if self.path.startswith("/user/calendars/"):
+            self.calendars.clear()
+        elif self.path.startswith("/meetings/"):
+            self.planned[:] = [m for m in self.planned if m["id"] != int(self.path.rsplit("/", 1)[1])]
+        else:
+            self.bots.clear()
         self.reply(200, {"status": "stopping"})
 
 
@@ -96,8 +113,8 @@ class Tests(unittest.TestCase):
         urls = [f"http://127.0.0.1:{s.server_port}" for s in self.servers]
         n.CFG.update(vexa=urls[0], whisper=urls[1], vexa_key="k", relay_token="t", user="u", password="p")
         self.panel, self.relay = urls[2], urls[3]
-        Vexa.bots.clear()
-        Vexa.calls.clear()
+        for kept in (Vexa.bots, Vexa.calls, Vexa.calendars, Vexa.planned):
+            kept.clear()
         Whisper.hits, Whisper.meanwhile = 0, None
 
     def tearDown(self):
@@ -279,6 +296,63 @@ class Tests(unittest.TestCase):
     def test_transcripts_need_the_password(self):
         for path in ("/api/meetings", "/api/meetings/2", "/api/meetings/2.txt"):
             self.assertEqual(self.ui("GET", path, password="wrong")[0], 401, path)
+
+    def speak(self, seed):
+        n.call("POST", self.relay + "/v1/audio/transcriptions", wav_upload(noise(2, seed)),
+               {"Authorization": "Bearer t"})
+
+    def test_follows_a_meeting_joined_from_the_calendar(self):
+        self.speak(1)  # no meeting yet
+        Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})
+        n.follow(self.state)
+        self.speak(2)
+        self.assertEqual((self.state.meeting, self.state.meeting_id, len(self.kept(11))), ("19:a", 11, 1))
+        Vexa.bots.clear()
+        n.follow(self.state)
+        self.speak(3)  # after it ended
+        self.assertEqual(len(self.kept(11)), 1)
+
+    def test_a_pause_lasts_until_a_different_meeting_begins(self):
+        Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})
+        self.ui("POST", "/api/pause")  # before the watcher has noticed this meeting
+        n.follow(self.state)
+        self.assertTrue(self.state.paused_since)
+        Vexa.bots.clear()
+        n.follow(self.state)
+        Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})  # a blip, not a new meeting
+        n.follow(self.state)
+        self.assertTrue(self.state.paused_since)
+        Vexa.bots[:] = [{"id": 12, "native_meeting_id": "19:b"}]
+        n.follow(self.state)
+        self.assertFalse(self.state.paused_since)
+
+    def calendar(self):
+        return json.loads(self.ui("GET", "/api/calendar")[1])
+
+    def test_calendar_is_connected_shown_and_turned_off_again(self):
+        self.assertEqual(self.calendar(), {"on": False})
+        for bad in ("", "http://outlook.example/c.ics", "not a link"):
+            self.assertEqual(self.ui("POST", "/api/calendar", {"url": bad})[0], 400, bad)
+        self.assertEqual(self.calendar(), {"on": False})
+        self.assertEqual(self.ui("POST", "/api/calendar", {"url": "webcal://outlook.example/c.ics"})[0], 200)
+        sent = next(c[2] for c in Vexa.calls if c[1] == "/user/calendars")
+        self.assertEqual((sent["ics_url"], sent["auto_join"], sent["bot_name"]),
+                         ("https://outlook.example/c.ics", True, "Skarion Notetaker"))
+
+        def planned(number, hour, native="19:p", **data):
+            return {"id": number, "status": "scheduled", "native_meeting_id": native,
+                    "data": {"scheduled_at": f"2026-12-26T{hour}:00:00+00:00", "title": f"m{number}", **data}}
+
+        Vexa.planned[:] = [planned(2, "11"), planned(1, "09"), planned(3, "10", native=None),
+                           planned(4, "12", auto_join=False)]
+        shown = self.calendar()
+        self.assertEqual((shown["on"], [m["title"] for m in shown["next"]]), (True, ["m1", "m2"]))
+        self.assertEqual(self.ui("POST", "/api/calendar/off")[0], 200)
+        self.assertEqual((self.calendar(), Vexa.planned), ({"on": False}, []))
+
+    def test_calendar_needs_the_password(self):
+        self.assertEqual(self.ui("GET", "/api/calendar", password="wrong")[0], 401)
+        self.assertEqual(self.ui("POST", "/api/calendar/off", csrf=False)[0], 403)
 
     def test_join_pause_resume_leave(self):
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": "https://evil.example/x"})[0], 400)

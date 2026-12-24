@@ -3,23 +3,6 @@
 A Vexa bot that joins a Teams meeting only when someone pastes its link, with Pause, Resume and Leave.
 It runs on the OVH VPS in `~/teams-notetaker`.
 
-## Use it
-
-1. Open https://notetaker.skarion.com.
-
-2. The user name is `skarion`. Show the password with:
-
-   ```bash
-   ssh ubuntu@40.160.139.188 "grep PANEL_PASSWORD teams-notetaker/deploy/.env"
-   ```
-
-3. Paste the meeting link, press **Add to meeting**, and admit the bot in Teams if it waits in the lobby.
-
-4. Press **Leave meeting** when done. Every meeting's text stays under **Saved transcripts**, newest first: open one
-   to read it, or press **Download .txt**.
-
-Do not connect a calendar to Vexa: that is what would make it join meetings by itself.
-
 ## If something goes wrong
 
 | Problem | What to do |

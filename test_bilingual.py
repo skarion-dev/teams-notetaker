@@ -1,14 +1,19 @@
 """deploy/bilingual.py with the models and Vexa stood in for."""
+import importlib.util
 import os
 import pathlib
 import shutil
 import sys
 import tempfile
 import unittest
+import wave
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent / "deploy"))
 import bilingual as b  # noqa: E402
+
+NUMPY = importlib.util.find_spec("numpy") is not None
+AV = importlib.util.find_spec("av") is not None
 
 
 class Rewrite(unittest.TestCase):
@@ -117,6 +122,124 @@ class Finished(unittest.TestCase):
         self.look(25 * 3600)
         self.assertEqual(self.ran, [])
         self.assertFalse(os.path.exists(self.folder))
+
+
+class Storing(unittest.TestCase):
+    """look() with storage on."""
+    setUp = Finished.setUp
+
+    def turn_on(self):
+        os.makedirs(os.path.join(b.DATA, "archive"))
+        with open(os.path.join(b.DATA, "archive", "settings.json"), "w") as f:
+            f.write("{}")
+
+    def look(self, later, works=True, saves=True):
+        b.look(self.written + later, lambda name: self.ran.append("rewrite") or works,
+               lambda name: self.ran.append("record") or saves)
+
+    def test_nothing_is_recorded_while_storage_is_off(self):
+        self.look(600)
+        self.assertEqual(self.ran, ["rewrite"])
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_records_after_the_rewrite_then_deletes_the_audio(self):
+        self.turn_on()
+        self.look(600)
+        self.assertEqual(self.ran, ["rewrite", "record"])
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_records_only_once_the_rewrite_is_given_up(self):
+        self.turn_on()
+        for _ in range(3):
+            self.look(600, works=False)
+        self.assertEqual(self.ran, ["rewrite"] * 3 + ["record"])
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_failed_recording_is_tried_again_without_another_rewrite(self):
+        self.turn_on()
+        self.look(600, saves=False)
+        self.look(700, saves=False)
+        self.assertTrue(os.path.exists(self.folder))
+        self.look(800)
+        self.assertEqual(self.ran, ["rewrite", "record", "record", "record"])
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_old_audio_is_recorded_without_a_rewrite_and_kept_at_most_a_week(self):
+        self.turn_on()
+        self.look(25 * 3600, saves=False)
+        self.assertTrue(os.path.exists(self.folder))
+        self.look(8 * 24 * 3600, saves=False)
+        self.assertEqual(self.ran, ["record", "record"])
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_folder_without_audio_needs_no_recording(self):
+        self.turn_on()
+        os.remove(os.path.join(self.folder, "1000.pcm"))
+        self.look(600)
+        self.assertEqual(self.ran, ["rewrite"])
+        self.assertFalse(os.path.exists(self.folder))
+
+
+@unittest.skipUnless(NUMPY, "needs numpy")
+class Record(unittest.TestCase):
+    """The recording itself."""
+
+    def setUp(self):
+        Finished.setUp(self)
+        Storing.turn_on(self)
+        os.remove(os.path.join(self.folder, "1000.pcm"))
+        self.track(10_000, [1000] * 16000)
+        self.track(10_500, [32000] * 16000)  # overlaps the first by half a second
+        self.track(13_000, [-5] * 8000)      # after a second and a half of nothing
+        self.target = os.path.join(b.DATA, "archive", "audio", "7")
+
+    def track(self, began, samples):
+        import numpy
+
+        numpy.asarray(samples, numpy.int16).tofile(os.path.join(self.folder, f"{began}.pcm"))
+
+    def test_tracks_share_one_timeline_and_are_clipped(self):
+        import numpy
+
+        with mock.patch.object(b, "BLOCK", 7000):  # blocks that cut through the tracks
+            sound = numpy.concatenate(list(b.mixed(b.tracks(self.folder))))
+        self.assertEqual(len(sound), 56000)
+        for low, high, value in [(0, 8000, 1000), (8000, 16000, 32767), (16000, 24000, 32000),
+                                 (24000, 48000, 0), (48000, 56000, -5)]:
+            self.assertTrue((sound[low:high] == value).all(), (low, high))
+
+    def test_writes_wav_when_m4a_cannot_be_made(self):
+        def broken(path, blocks):
+            with open(path, "wb") as f:
+                f.write(b"half")
+            raise RuntimeError
+
+        with mock.patch.object(b, "write_m4a", broken):
+            b.record("7")
+        with wave.open(self.target + ".wav") as w:
+            self.assertEqual((w.getnchannels(), w.getframerate(), w.getnframes()), (1, 16000, 56000))
+        self.assertEqual(os.listdir(os.path.dirname(self.target)), ["7.wav"])
+
+    @unittest.skipUnless(AV, "needs av")
+    def test_writes_a_mono_m4a_of_the_right_length(self):
+        import av
+
+        b.record("7")
+        self.assertEqual(os.listdir(os.path.dirname(self.target)), ["7.m4a"])
+        with av.open(self.target + ".m4a") as f:
+            self.assertEqual(f.streams.audio[0].codec_context.name, "aac")
+            self.assertEqual(f.streams.audio[0].codec_context.layout.name, "mono")
+            self.assertAlmostEqual(f.duration / 1e6, 3.5, delta=0.2)
+
+    def test_a_meeting_deleted_while_being_recorded_is_not_kept(self):
+        def write(path, blocks):
+            with open(path, "wb") as f:
+                f.write(b"x")
+            shutil.rmtree(self.folder)
+
+        with mock.patch.object(b, "write_m4a", write):
+            b.record("7")
+        self.assertEqual(os.listdir(os.path.dirname(self.target)), [])
 
 
 if __name__ == "__main__":

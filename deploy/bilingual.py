@@ -4,6 +4,10 @@ The live transcript comes from an English model. This reads the audio the relay 
 Bangla, transcribes the meeting again: a Bangla model for Bangla, the English model for English. The result
 replaces the live transcript. It works only while no meeting is on, and deletes the audio when it is done.
 
+When storage is on (DATA_DIR/archive/settings.json exists), the audio is first mixed into one recording,
+DATA_DIR/archive/audio/<meeting>.m4a (.wav if that cannot be made), for archive.py to upload. If that fails,
+the audio is kept for up to a week and tried again.
+
 The two models in ~/teams-notetaker/models on the server:
   lid         Systran/faster-whisper-base, only to tell the languages apart
   bangla-ct2  bengaliAI/tugstugi_bengaliai-asr_whisper-medium, converted with
@@ -19,7 +23,9 @@ import subprocess
 import sys
 import time
 import urllib.request
+import wave
 from datetime import datetime, timezone
+from fractions import Fraction
 
 DATA = os.environ.get("DATA_DIR", "/data")
 MODELS = os.environ.get("MODELS_DIR", "/models")
@@ -29,7 +35,9 @@ ENGLISH_SURE = 0.8  # the English model makes nonsense of Bangla, so it gets onl
 LONGEST, GAP = 28, 3  # seconds: what a model takes in one go, and the pause that ends a turn
 # One wording at a time: weighing five takes several times the memory on long turns, which this server has not got.
 EFFORT = {"beam_size": 1, "best_of": 1}
-TRIES, KEEP = 3, 24 * 3600  # audio is deleted after this many failures, or this long, whatever happens
+TRIES, KEEP = 3, 24 * 3600  # the rewrite is given up after this many failures, or this long
+MOST = 7 * 24 * 3600  # audio that cannot be made into a recording is deleted after this long
+RATE, BLOCK = 16000, 60 * 16000  # samples a second, and how many are mixed at a time
 
 
 def vexa(path):
@@ -215,6 +223,91 @@ def meeting(meeting_id):
           f"in {time.monotonic() - begun:.0f} s, peak memory {peak_memory():.1f} GB", flush=True)
 
 
+def storing():
+    return os.path.exists(os.path.join(DATA, "archive", "settings.json"))
+
+
+def tracks(folder):
+    """[(start ms, path, samples)] of the raw audio, earliest first."""
+    found = []
+    try:
+        for name in os.listdir(folder):
+            if name.endswith(".pcm"):
+                path = os.path.join(folder, name)
+                samples = os.path.getsize(path) // 2
+                if samples:
+                    found.append((int(name[:-4]), path, samples))
+    except FileNotFoundError:  # deleted from the panel just now
+        return []
+    return sorted(found)
+
+
+def mixed(found):
+    """All tracks on one timeline, a block at a time: silence between them, overlaps added up and clipped."""
+    import numpy
+
+    first = found[0][0]
+    placed = [((began - first) * RATE // 1000, path, samples) for began, path, samples in found]
+    total = max(at + samples for at, _, samples in placed)
+    for start in range(0, total, BLOCK):
+        block = numpy.zeros(min(BLOCK, total - start), numpy.int32)
+        for at, path, samples in placed:
+            low, high = max(start, at), min(start + len(block), at + samples)
+            if low < high:
+                # Mapped anew for each block, so what has been read does not stay in memory.
+                block[low - start:high - start] += numpy.memmap(path, numpy.int16, "r", (low - at) * 2, (high - low,))
+        yield numpy.clip(block, -32768, 32767).astype(numpy.int16)
+
+
+def write_m4a(path, blocks):
+    import av
+
+    with av.open(path, "w", format="mp4") as out:
+        stream = out.add_stream("aac", rate=RATE)
+        stream.codec_context.layout = "mono"
+        stream.codec_context.bit_rate = 48000
+        done = 0
+        for block in blocks:
+            frame = av.AudioFrame.from_ndarray(block.reshape(1, -1), format="s16", layout="mono")
+            frame.sample_rate = RATE
+            frame.time_base, frame.pts = Fraction(1, RATE), done  # older av has to be told where each block goes
+            done += len(block)
+            out.mux(stream.encode(frame))
+        out.mux(stream.encode(None))
+
+
+def write_wav(path, blocks):
+    with wave.open(path, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(RATE)
+        for block in blocks:
+            out.writeframes(block.tobytes())
+
+
+def record(meeting_id):
+    """Mix a meeting's audio into the one recording that will be saved."""
+    folder = os.path.join(DATA, "audio", meeting_id)
+    found = tracks(folder)
+    if not found or not storing():
+        return
+    target = os.path.join(DATA, "archive", "audio", meeting_id)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    part, kind, other = target + ".part", ".m4a", ".wav"
+    try:
+        write_m4a(part, mixed(found))
+    except Exception as e:  # av is missing, or differs from what this expects
+        print(f"meeting {meeting_id}: no m4a ({type(e).__name__}), writing wav", flush=True)
+        kind, other = other, kind
+        write_wav(part, mixed(found))
+    os.replace(part, target + kind)
+    if os.path.exists(target + other):
+        os.remove(target + other)
+    # Deleted from the panel, or storage turned off, while this was at work.
+    if not os.path.isdir(folder) or not storing():
+        os.remove(target + kind)
+
+
 def waiting(now):
     """Meetings whose audio has stopped arriving."""
     root = os.path.join(DATA, "audio")
@@ -229,12 +322,16 @@ def waiting(now):
             yield name, folder, now - newest
 
 
-def attempt(name):
-    return subprocess.run([sys.executable, "-u", os.path.abspath(__file__), "--meeting", name]).returncode == 0
+def attempt(name, what="--meeting"):
+    return subprocess.run([sys.executable, "-u", os.path.abspath(__file__), what, name]).returncode == 0
 
 
-def look(now, run=attempt):
-    """One round: handle each finished meeting, and delete its audio once that is settled."""
+def keep(name):
+    return attempt(name, "--record")
+
+
+def look(now, run=attempt, save=keep):
+    """One round: handle each finished meeting, and delete its audio once that and any recording are settled."""
     for name, folder, age in list(waiting(now)):
         if age < KEEP:
             if busy():
@@ -254,12 +351,29 @@ def look(now, run=attempt):
                 os.utime(note, (stamp - QUIET, stamp - QUIET))  # writing the note is not new audio
                 if not run(name) and tries + 1 < TRIES:
                     continue
+        if storing() and tracks(folder):
+            if age < KEEP:
+                # The rewrite is settled: if only the recording fails, the rewrite must not run again.
+                note = os.path.join(folder, "tries")
+                stamp = os.path.getmtime(folder)
+                with open(note, "w") as f:
+                    f.write(str(TRIES))
+                os.utime(note, (stamp - QUIET, stamp - QUIET))
+            if not save(name):
+                if age < MOST:
+                    continue
+                print(f"meeting {name}: no recording after a week, the audio is deleted", flush=True)
+                part = os.path.join(DATA, "archive", "audio", name + ".part")
+                if os.path.exists(part):
+                    os.remove(part)
         shutil.rmtree(folder, ignore_errors=True)
 
 
 def main():
     if sys.argv[1:2] == ["--meeting"]:
         return meeting(sys.argv[2])
+    if sys.argv[1:2] == ["--record"]:
+        return record(sys.argv[2])
     print("waiting for finished meetings", flush=True)
     while True:
         look(time.time())

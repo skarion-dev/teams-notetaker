@@ -351,7 +351,8 @@ class Deploy(unittest.TestCase):
 
     def test_the_notetaker_is_given_its_lists_and_limit(self):
         services = compose_services()
-        self.assertIn("./privacy.py:/app/privacy.py:ro", services["notetaker"])
+        for name in ("org_meetings", "privacy", "archive"):
+            self.assertIn(f"./{name}.py:/app/{name}.py:ro", services["notetaker"])
         self.assertIn("MAX_MEETINGS: ${MAX_MEETINGS:-1}", services["notetaker"])
         self.assertIn("mem_limit: ${VEXA_MEMORY:-2500m}", services["vexa"])
 

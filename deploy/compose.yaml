@@ -18,7 +18,7 @@ x-cortex: &cortex
   mem_limit: 256m
   cpus: 1
   volumes: [cortex-data:/data]
-  environment:
+  environment: &cortex-env
     CORTEX_ADMIN_TOKEN: ${CORTEX_ADMIN_TOKEN:-}
     CORTEX_INGEST_TOKEN: ${CORTEX_INGEST_TOKEN:-}
     CORTEX_DATA: /data
@@ -30,6 +30,13 @@ services:
     <<: *cortex
     build: ../cortex  # the plain Dockerfile: text only, no speech or ML packages
     ports: ["127.0.0.1:18600:8000"]  # only to the server itself
+    environment:
+      <<: *cortex-env
+      # Sign-in with Microsoft, for this service only: off unless all four have a value.
+      CORTEX_SIGNIN_TENANT_ID: ${CORTEX_SIGNIN_TENANT_ID:-}
+      CORTEX_SIGNIN_CLIENT_ID: ${CORTEX_SIGNIN_CLIENT_ID:-}
+      CORTEX_SIGNIN_CLIENT_SECRET: ${CORTEX_SIGNIN_CLIENT_SECRET:-}
+      CORTEX_PUBLIC_URL: ${CORTEX_PUBLIC_URL:-}
 
   cortex-worker:
     <<: *cortex
@@ -125,7 +132,7 @@ services:
       RELAY_TOKEN: ${RELAY_TOKEN}
       PANEL_PASSWORD: ${PANEL_PASSWORD}
       STATE_FILE: /data/state.json
-      DATA_DIR: /data  # keeps each meeting's audio until bangla has looked at it
+      DATA_DIR: /data  # each meeting's audio until bangla is done with it, and recordings waiting for SharePoint
       NAMES: ${NAMES:-}  # names and words to listen for, e.g. your company and your team
       MAX_MEETINGS: ${MAX_MEETINGS:-1}  # meetings it can be in at once; setup.sh checks the server has room
       # Sending finished meetings to Cortex: off unless all three have a value (see cortex_on in notetaker.py).
@@ -139,6 +146,7 @@ services:
     volumes:
       - ../notetaker.py:/app/notetaker.py:ro
       - ./org_meetings.py:/app/org_meetings.py:ro
+      - ./archive.py:/app/archive.py:ro
       - ./privacy.py:/app/privacy.py:ro
       - panel:/data
 

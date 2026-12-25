@@ -161,6 +161,7 @@ class Meetings(unittest.TestCase):
         Microsoft.messages = thread("now", event())
         self.assertEqual(self.look(3), [LINK.format("now")])
         self.assertEqual(self.org.status()["last"]["result"], "joined")
+        self.assertEqual(self.titles, ["now"])
         self.org = self.start()
         self.assertEqual(self.look(), [LINK.format("now")])  # nor again after a restart
 
@@ -176,9 +177,10 @@ class Meetings(unittest.TestCase):
 
     def test_a_meeting_whose_chat_is_old_is_noticed_once_something_is_written_in_it(self):
         self.connect()
-        Microsoft.chats = {"ana": [chat("weekly", updated=90000, written=10)]}
+        Microsoft.chats = {"ana": [{**chat("weekly", updated=90000, written=10), "topic": ""}]}
         Microsoft.messages = thread("weekly", said(), event())
         self.assertEqual(self.look(), [LINK.format("weekly")])
+        self.assertEqual(self.titles, [""])
 
     def test_leaves_other_chats_and_meetings_alone(self):
         self.connect()

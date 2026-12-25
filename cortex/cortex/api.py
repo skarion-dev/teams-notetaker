@@ -1,18 +1,19 @@
-"""Single-tenant, administrator-only pilot API. No implicit public data access."""
+"""Single-tenant pilot API. No implicit public data access: each person sees what access.py allows."""
 
 import json
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
-from . import intelligence, store, web
+from . import access, intelligence, signin, store, web
 
 STATIC = Path(__file__).parent / "static"
 
@@ -35,38 +36,84 @@ def matches_token(authorization, token):
     return len(token) >= 24 and secrets.compare_digest(authorization.encode(), ("Bearer " + token).encode())
 
 
-def auth(authorization: str = Header(default="")):
+INGEST = access.Person("ingest", "Ingest token", "ingest")
+
+
+def from_session(request):
+    who = signin.session_person(request.cookies)
+    if not who:
+        raise HTTPException(401, "Authentication required")
+    # A header of our own cannot be sent from another site without a preflight, which is never allowed.
+    if request.method not in ("GET", "HEAD") and request.headers.get("x-cortex") != "1":
+        raise HTTPException(403, "Missing X-Cortex header")
+    return who
+
+
+def person(request: Request):
+    """Who is asking. An Authorization header, if there is one, is all that counts."""
+    authorization = request.headers.get("authorization")
+    if authorization is None:
+        return from_session(request)
     token = os.getenv("CORTEX_ADMIN_TOKEN", "")
     if len(token) < 24:
         raise HTTPException(503, "Configure an administrator token of at least 24 characters")
     if not matches_token(authorization, token):
         raise HTTPException(401, "Authentication required")
-    return "admin"
+    return access.ADMIN_TOKEN
 
 
-def ingest_auth(authorization: str = Header(default="")):
-    for name in ("CORTEX_ADMIN_TOKEN", "CORTEX_INGEST_TOKEN"):
-        if matches_token(authorization, os.getenv(name, "")):
-            return "admin" if name == "CORTEX_ADMIN_TOKEN" else "ingest"
+def ingester(request: Request):
+    """As person(), for the two import routes, which the ingest token may also use."""
+    authorization = request.headers.get("authorization")
+    if authorization is None:
+        who = from_session(request)
+        if who.role not in ("manager", "admin"):
+            raise HTTPException(403, "Not allowed")
+        return who
+    if matches_token(authorization, os.getenv("CORTEX_ADMIN_TOKEN", "")):
+        return access.ADMIN_TOKEN
+    if matches_token(authorization, os.getenv("CORTEX_INGEST_TOKEN", "")):
+        return INGEST
     raise HTTPException(401, "Authentication required")
 
 
-app.add_middleware(web.Guard, authorize_upload=ingest_auth)
+def need(*roles):
+    def check(who: Annotated[access.Person, Depends(person)]):
+        if who.role not in roles:
+            raise HTTPException(403, "Not allowed")
+        return who
+
+    return Depends(check)
 
 
-Admin = Annotated[str, Depends(auth)]
-Ingester = Annotated[str, Depends(ingest_auth)]
+app.add_middleware(web.Guard, authorize_upload=ingester)
+signin.register(app)
 
 
-def require(cid):
-    r = store.get(cid)
+Anyone = Annotated[access.Person, Depends(person)]
+Member = Annotated[access.Person, need("member", "manager", "admin")]
+Manager = Annotated[access.Person, need("manager", "admin")]
+Admin = Annotated[access.Person, need("admin")]
+Ingester = Annotated[access.Person, Depends(ingester)]
+
+NOT_FOUND = "Communication not found"
+
+
+def require(cid, who):
+    """The record, or the same 404 whether it does not exist or is not for this person."""
+    r = store.get(cid, who=who)
     if not r:
-        raise HTTPException(404, "Communication not found")
+        raise HTTPException(404, NOT_FOUND)
     return r
 
 
 def bad(e):
     return HTTPException(400, str(e))
+
+
+def note(who, event, target, detail=""):
+    with store.db() as c:
+        store.audit(c, who.id, event, target, detail)
 
 
 @app.get("/")
@@ -90,6 +137,7 @@ class Candidate(BaseModel):
     email: str | None = None
     aliases: list[str] = Field(default_factory=list)
     owner: str | None = None
+    department: Annotated[str, StringConstraints(strip_whitespace=True, max_length=100)] | None = None
 
 
 class TextInput(BaseModel):
@@ -123,22 +171,44 @@ class Ask(BaseModel):
     candidate_id: str | None = None
 
 
+class Role(BaseModel):
+    role: Literal["none", "member", "manager", "admin"]
+
+
+Kind = Literal["candidate", "department", "communication"]
+Value = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+class Grant(BaseModel):
+    kind: Kind
+    value: Value
+
+
+class Restriction(BaseModel):
+    restricted: bool
+
+
+@app.get("/api/me")
+def me(who: Anyone):
+    return {"id": who.id, "name": who.name, "role": who.role, "signed_in": who != access.ADMIN_TOKEN}
+
+
 @app.get("/api/candidates")
-def candidates(_: Admin):
-    return store.candidates()
+def candidates(who: Member):
+    return store.candidates(who=who)
 
 
 @app.post("/api/candidates")
-def candidate(item: Candidate, _: Admin):
+def candidate(item: Candidate, who: Manager):
     try:
-        store.put_candidate(item.model_dump())
+        store.put_candidate(item.model_dump(), actor=who.id)
         return {"ok": True}
     except ValueError as e:
         raise bad(e)
 
 
 @app.post("/api/ingest/text")
-def ingest_text(item: TextInput, actor: Ingester):
+def ingest_text(item: TextInput, who: Ingester):
     try:
         cid, created = store.ingest(
             source=item.source,
@@ -149,22 +219,25 @@ def ingest_text(item: TextInput, actor: Ingester):
             participants=item.participants,
             occurred=item.occurred,
             original=item.text,
-            actor=actor,
+            actor=who.id,
         )
-        return ingested(cid, created)
+        return ingested(cid, created, who)
     except ValueError as e:
         raise bad(e)
 
 
-def ingested(cid, created):
+def ingested(cid, created, who):
     if cid is None:
         return {"id": None, "created": False, "deleted": True}
+    # An import that matches a record a manager cannot open must not give away its id.
+    if not created and who.role == "manager" and not store.get(cid, who=who):
+        return {"id": None, "created": False, "deleted": False, "exists": True}
     return {"id": cid, "created": created}
 
 
 @app.post("/api/ingest/audio")
 def ingest_audio(
-    actor: Ingester,
+    who: Ingester,
     file: Annotated[UploadFile, File()],
     title: Annotated[str, Form()],
     consent: Annotated[bool, Form()] = False,
@@ -187,9 +260,9 @@ def ingest_audio(
             participants=people,
             media_path=staged,
             extension=Path(file.filename or "").suffix.lower(),
-            actor=actor,
+            actor=who.id,
         )
-        return ingested(cid, created)
+        return ingested(cid, created, who)
     except store.UploadRejected as e:
         raise HTTPException(413, str(e))
     except ValueError as e:
@@ -197,22 +270,22 @@ def ingest_audio(
 
 
 @app.get("/api/communications")
-def communications(_: Admin, q: str = "", candidate_id: str = "", status: str = "", limit: int = 100):
-    return store.search(q, candidate_id, status, min(max(limit, 1), 200))
+def communications(who: Member, q: str = "", candidate_id: str = "", status: str = "", limit: int = 100):
+    return store.search(q, candidate_id, status, min(max(limit, 1), 200), who=who)
 
 
 @app.get("/api/communications/{cid}")
-def detail(cid: str, _: Admin):
-    r = require(cid)
-    with store.db() as c:
-        store.audit(c, "admin", "read", cid)
+def detail(cid: str, who: Member):
+    r = require(cid, who)
+    r["media"] = True if r["media"] else None  # where the file is kept is not the reader's business
+    note(who, "read", cid)
     return r
 
 
 @app.delete("/api/communications/{cid}")
-def delete(cid: str, _: Admin):
+def delete(cid: str, who: Admin):
     try:
-        store.delete(cid)
+        store.delete(cid, actor=who.id)
     except LookupError as e:
         raise HTTPException(404, str(e))
     except store.Busy as e:
@@ -221,73 +294,66 @@ def delete(cid: str, _: Admin):
 
 
 @app.get("/api/communications/{cid}/audio")
-def audio(cid: str, _: Admin):
-    r = require(cid)
+def audio(cid: str, who: Member):
+    r = require(cid, who)
     if not r["media"]:
         raise HTTPException(404, "No source media")
     path = (store.root() / r["media"]).resolve()
     if not path.is_relative_to(store.root() / "communications") or not path.is_file():
         raise HTTPException(404, "Media missing")
-    with store.db() as c:
-        store.audit(c, "admin", "media_read", cid)
+    note(who, "media_read", cid)
     return FileResponse(path, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/communications/{cid}/review")
-def review(cid: str, item: Review, _: Admin):
-    require(cid)
+def review(cid: str, item: Review, who: Manager):
     try:
-        store.review_link(cid, item.candidate_id, item.accept)
+        store.review_link(cid, item.candidate_id, item.accept, who=who, actor=who.id)
         return {"ok": True}
+    except LookupError:
+        raise HTTPException(404, NOT_FOUND)
     except ValueError as e:
         raise bad(e)
 
 
 @app.post("/api/communications/{cid}/retry")
-def retry(cid: str, _: Admin):
-    require(cid)
-    with store.db() as c:
-        result = c.execute(
-            "UPDATE jobs SET state='queued',attempts=0,error=NULL,updated=? WHERE communication_id=? AND state IN ('failed','done')",
-            (store.now(), cid),
-        )
-        if not result.rowcount:
-            raise HTTPException(409, "Job already queued or running")
-        c.execute("UPDATE communications SET status='queued',error=NULL,updated=? WHERE id=?", (store.now(), cid))
-        store.audit(c, "admin", "retry", cid)
+def retry(cid: str, who: Manager):
+    try:
+        store.retry(cid, who=who, actor=who.id)
+    except LookupError:
+        raise HTTPException(404, NOT_FOUND)
+    except store.Busy as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/communications/{cid}/restrict")
+def restrict(cid: str, item: Restriction, who: Admin):
+    try:
+        store.restrict(cid, item.restricted, actor=who.id)
+    except LookupError:
+        raise HTTPException(404, NOT_FOUND)
     return {"ok": True}
 
 
 @app.get("/api/review")
-def reviews(_: Admin):
-    with store.db() as c:
-        return [
-            dict(x)
-            for x in c.execute(
-                """SELECT l.*,m.title,c.name FROM links l JOIN communications m ON m.id=l.communication_id JOIN candidates c ON c.id=l.candidate_id WHERE reviewed=0 ORDER BY confidence DESC LIMIT 500"""
-            )
-        ]
+def reviews(who: Manager):
+    return store.review_queue(who=who)
 
 
 @app.get("/api/commitments")
-def commitments(_: Admin):
-    with store.db() as c:
-        return [
-            dict(x)
-            for x in c.execute(
-                "SELECT k.*,m.title FROM commitments k JOIN communications m ON m.id=k.communication_id ORDER BY m.occurred DESC LIMIT 500"
-            )
-        ]
+def commitments(who: Member):
+    return store.commitments(who=who)
 
 
 @app.post("/api/commitments/{kid}")
-def commitment(kid: str, item: State, _: Admin):
+def commitment(kid: str, item: State, who: Member):
     if item.state not in ("proposed", "confirmed", "done", "dismissed"):
         raise HTTPException(400, "Invalid state")
-    with store.db() as c:
-        if not c.execute("UPDATE commitments SET state=? WHERE id=?", (item.state, kid)).rowcount:
-            raise HTTPException(404, "Not found")
-        store.audit(c, "admin", "commitment_state", kid, item.state)
+    try:
+        store.set_commitment(kid, item.state, who=who, actor=who.id)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
     return {"ok": True}
 
 
@@ -297,24 +363,70 @@ def coverage(_: Admin):
 
 
 @app.post("/api/calls/{call_id}/disposition")
-def disposition(call_id: str, item: Disposition, _: Admin):
+def disposition(call_id: str, item: Disposition, who: Admin):
     try:
-        store.disposition(call_id, item.disposition, item.communication_id, item.note)
+        store.disposition(call_id, item.disposition, item.communication_id, item.note, actor=who.id)
         return {"ok": True}
     except ValueError as e:
         raise bad(e)
 
 
 @app.post("/api/ask")
-def ask(item: Ask, _: Admin):
-    hits = store.retrieve(item.question, item.candidate_id)
+def ask(item: Ask, who: Member):
+    hits = store.retrieve(item.question, item.candidate_id, who=who)
+    # The question is not recorded.
+    asked = item.candidate_id or ""
+    note(who, "ask", asked if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", asked) else "")
     return intelligence.answer(item.question, hits)
+
+
+@app.get("/api/users")
+def users(_: Admin):
+    return store.users()
+
+
+@app.post("/api/users/{user_id}")
+def set_role(user_id: str, item: Role, who: Admin):
+    # So that an administrator cannot lock themselves out by a slip.
+    if user_id == who.id:
+        raise HTTPException(400, "You cannot change your own role")
+    try:
+        store.set_role(user_id, item.role, actor=who.id)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/users/{user_id}/grants")
+def add_grant(user_id: str, item: Grant, who: Admin):
+    try:
+        store.add_grant(user_id, item.kind, item.value, actor=who.id)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise bad(e)
+    return {"ok": True}
+
+
+@app.delete("/api/users/{user_id}/grants")
+def remove_grant(user_id: str, kind: Kind, value: Value, who: Admin):
+    try:
+        store.remove_grant(user_id, kind, value, actor=who.id)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    return {"ok": True}
 
 
 @app.get("/api/audit")
 def audit(_: Admin):
     with store.db() as c:
-        return [dict(x) for x in c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 500")]
+        return [
+            dict(x)
+            for x in c.execute(
+                "SELECT a.*,coalesce(nullif(u.name,''),nullif(u.username,''),a.actor) AS actor_name "
+                "FROM audit a LEFT JOIN users u ON u.id=a.actor ORDER BY a.id DESC LIMIT 500"
+            )
+        ]
 
 
 class Correction(BaseModel):
@@ -323,10 +435,12 @@ class Correction(BaseModel):
 
 
 @app.post("/api/communications/{cid}/corrections")
-def correction(cid: str, item: Correction, _: Admin):
-    require(cid)
+def correction(cid: str, item: Correction, who: Member):
+    require(cid, who)
     try:
-        store.correct(cid, item.segment_id, item.text)
+        store.correct(cid, item.segment_id, item.text, who=who, actor=who.id)
         return {"ok": True, "status": "queued"}
+    except LookupError:
+        raise HTTPException(404, NOT_FOUND)
     except ValueError as e:
         raise bad(e)

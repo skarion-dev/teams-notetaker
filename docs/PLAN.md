@@ -4,7 +4,7 @@ One repository, two parts:
 
 - **Notetaker** (`notetaker.py`, `deploy/`): a bot that joins a Teams meeting on request and saves its transcript. Live.
 - **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
-  A single-administrator pilot. Not live.
+  A pilot with per-person sign-in and access rules. Not live.
 
 A finished notetaker meeting can become a Cortex communication. Everything else in Cortex works from there.
 
@@ -45,6 +45,7 @@ Not verified:
 - No real speech model or language model has been run in Cortex.
 - The `cortex-graph` service has not been run in a container.
 - No live Microsoft Graph tenant. The requests were compared with Microsoft's documentation only.
+- Sign-in has not been run against a real Entra tenant, and no acceptance test in a browser has been done on the server.
 - Nothing on the server.
 
 The next steps are the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.md), and the Graph trial with test
@@ -56,7 +57,7 @@ users, in the [developer guide](DEVELOPER_GUIDE.md).
 |---|---|---|
 | Joining Teams meetings | Notetaker bot joins on request, as a guest | Recording and consent approval |
 | Automatic recording of every call | Not built | See [TEAMS.md](../cortex/docs/TEAMS.md) |
-| Cortex web page and API | Built, one shared administrator token | Per-person sign-in, access rules, browser acceptance testing |
+| Cortex web page and API | Built, per-person sign-in and access rules; shared administrator token remains | Real tenant, HTTPS address, browser acceptance testing |
 | Audio transcription in Cortex | faster-whisper code path, not on the server | Real audio, model and capacity evaluation |
 | Bangla and Banglish meaning | Prompts and evidence checks for a local model | Bilingual evaluation on held-out recordings |
 | Speaker labels | Kept from transcripts; optional diarization | Real tests; never biometric identities |
@@ -83,7 +84,7 @@ users, in the [developer guide](DEVELOPER_GUIDE.md).
 
 | Work | Needs | Gate |
 |---|---|---|
-| Sign-in per person, and access per candidate or department | A choice of identity provider (Microsoft Entra is the natural one) | Negative-access tests across two account managers, management and a restricted case |
+| Sign-in per person, and access per candidate or department (**built**, Microsoft Entra) | An Entra app, an HTTPS address, people to try it | Negative-access tests across two account managers, management and a restricted case: automated ones exist, **not yet done with real accounts** |
 | Retention periods, access audit | A policy decision | Deletion covers originals, derived data and backups as the policy says |
 | Postgres, a job queue and object storage | Only once one machine is not enough | A crash, retry and restore demonstration with no lost source |
 
@@ -97,14 +98,17 @@ users, in the [developer guide](DEVELOPER_GUIDE.md).
 | Mail, calendar, chat | Approved scope for each | Only approved content, without duplicates |
 | Follow-ups, SOP comparison, contradiction flags | The phase 2 results | Every item cites its source and is reviewed; nothing escalates by itself |
 
-Cortex must not hold real candidate data on a shared address until phase 3 sign-in exists.
+Cortex must not hold real candidate data on a shared address until the phase 3 sign-in gate is passed by people, on an
+HTTPS address.
 
 ## Release checklist for real data
 
 - [ ] Recording notice and consent workflow approved
 - [ ] Microsoft platform capability and licensing confirmed for anything beyond the guest bot
 - [ ] Bangla and Banglish quality report, and a capacity test of the chosen models
-- [ ] Per-person sign-in, least privilege, restricted areas, retention and deletion, access audit
+- [ ] Per-person sign-in, least privilege, restricted areas, access audit (built; not yet tried with a real tenant)
+- [ ] HTTPS address for Cortex
+- [ ] Retention and deletion, encryption at rest, rate limiting
 - [ ] Source preservation, recovery, retries and monitoring shown to work
 - [ ] Coverage rules, manual review queue, checks for false candidate links
 - [ ] Deployment, secret rotation, backup and rollback documented and tried

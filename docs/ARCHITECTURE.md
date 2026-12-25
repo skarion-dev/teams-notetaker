@@ -52,14 +52,28 @@ beside them.
 - The compose ports are bound to the server itself. The notetaker page is published to the web by the server's own
   setup, outside this repository, and asks for a sign-in. Cortex is not published.
 - The relay accepts audio only with the relay token.
-- Every Cortex API call needs a token, also from inside the compose network. `/health` and the static page
-  need none. The administrator token can do everything. The ingest token can only add communications.
+- Every Cortex API call needs a token or a session, also from inside the compose network. `/health`, the static page and
+  the sign-in addresses under `/auth/` need none. The administrator token can do everything. The ingest token can only
+  add communications. Sign-in is described [below](#sign-in-and-access).
 - Meeting text, mail and model output are untrusted. The web pages insert them as text, never as HTML, and Cortex sends
   headers that allow scripts only from itself.
 - The language model address is trusted: transcripts are sent to it. Keep it local.
-- The Microsoft credentials are given only to `cortex-graph`. Some of its permissions reach the whole tenant; the code
-  alone limits them to approved users.
+- The Graph credentials are given only to `cortex-graph`, and the sign-in ones only to `cortex-api`. Some of its
+  permissions reach the whole tenant; the code alone limits them to approved users.
 - The deploy key can only run the deploy script, but that script runs what is on `main`.
+
+## Sign-in and access
+
+With the four sign-in settings, `cortex-api` sends the browser to Microsoft (authorization code with PKCE) and, on the
+way back, fetches the token and Microsoft's signing keys from `login.microsoftonline.com`. A person is keyed by `oid`.
+The session is a random value in a cookie, kept as a hash in the database for 8 hours. It needs the address people open
+(`CORTEX_PUBLIC_URL`); staff need HTTPS there, which the server does not provide yet.
+
+Roles (`none`, `member`, `manager`, `admin`) and grants (candidate, department, single record) are read from the database
+on every request. One rule in `access.py` decides which records a person sees, and every read path applies it; see the
+[Cortex README](../cortex/README.md#sign-in-and-access). Because a record's analysis uses summaries of other records,
+the worker draws history only from unrestricted records about a subset of the same candidates, notes which it used, and
+the analysis is withheld from anyone who cannot open one of them.
 
 ## Failure behaviour
 
@@ -69,6 +83,7 @@ beside them.
 | Cortex rejects a meeting (other 4xx) | It is marked "Refused by Cortex" and not tried again. |
 | Cortex does not build or start during a deploy | The notetaker is deployed; the run is marked failed. |
 | A Cortex test fails in CI | Nothing is deployed, the notetaker included. |
+| Sign-in fails | The page says so; the log has only the kind of error. The administrator token still works. |
 | Microsoft refuses or throttles a Graph request | The error code is shown in Sync health and the next run tries again. The deploy does not notice. |
 | The worker dies during a job | Its lease runs out after up to 2 minutes and the job is queued again. After 3 attempts it is marked failed; **Retry** starts over. |
 | No speech recognition, or a configured language model that cannot be reached | The job is marked failed; **Retry** starts it again. With no language model configured, the record is stored without analysis. |

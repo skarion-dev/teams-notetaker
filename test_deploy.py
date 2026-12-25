@@ -69,7 +69,8 @@ on() { profile cortex; }
 args="$*"
 case "${args#compose }" in
   *"exec -T notetaker"*) echo "$STATE" ;;
-  *"exec -T vexa"*) cat >/dev/null ;;
+  *"exec -T vexa"*) cat >/dev/null
+    echo "env MAX_MEETINGS=$MAX_MEETINGS VEXA_MEMORY=$VEXA_MEMORY" >> "$HOME/env.log" ;;
   "config --services") echo notetaker; if on; then echo cortex-api; echo cortex-worker; fi
     if profile graph; then echo cortex-graph; fi ;;
   "build cortex-api") [ "$CORTEX" != no-build ] ;;
@@ -278,6 +279,81 @@ class Deploy(unittest.TestCase):
         self.assertEqual((self.root / "notetaker.py").read_text(), "new")
         self.assertEqual((self.root / "deploy" / ".env").read_text(), "SECRET=kept")
         self.assertTrue((self.root / "deploy" / "ran").exists())
+
+    def setup_sh(self, env_text, available_mb=None):
+        """The real setup.sh, on a server with this .env and this much free memory."""
+        self.env_file(env_text)
+        for name in ("docker.log", "env.log"):
+            (self.home / name).unlink(missing_ok=True)
+        meminfo = self.home / "meminfo"
+        meminfo.unlink(missing_ok=True)
+        if available_mb is not None:
+            meminfo.write_text(f"MemTotal:       99999999 kB\nMemAvailable:   {available_mb * 1024} kB\n")
+        (self.root / "deploy" / "setup.sh").write_text((HERE / "deploy" / "setup.sh").read_text())
+        env = {"HOME": str(self.home), "PATH": self.path, "STATE": "free", "SERVICE": "running", "CORTEX": "ok",
+               "MEMINFO": str(meminfo)}
+        return subprocess.run(["sh", str(self.root / "deploy" / "setup.sh")], env=env, capture_output=True, timeout=60)
+
+    def bots_at_once(self):
+        return [x for x in self.docker() if x.startswith("exec -T vexa python3 - ")]
+
+    def test_one_meeting_is_the_default_and_adds_nothing_to_env(self):
+        for line in ("", "\nMAX_MEETINGS=1", "\nMAX_MEETINGS="):
+            with self.subTest(line):
+                text = ENV + "\nINTERNAL_API_SECRET=s" + line + "\n"
+                result = self.setup_sh(text)  # no memory to read, and none is asked for
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.env_file(), text)
+                self.assertEqual(self.bots_at_once(), ["exec -T vexa python3 - 1"])
+                self.assertIn("env MAX_MEETINGS=1 VEXA_MEMORY=2500m", (self.home / "env.log").read_text())
+
+    def test_more_meetings_give_vexa_more_memory_and_that_many_bots(self):
+        for number, memory in ((2, 4000), (5, 8500)):
+            with self.subTest(number):
+                result = self.setup_sh(ENV + f"\nVEXA_MEMORY=1m\nMAX_MEETINGS={number}", memory - 2500 + 1000)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(re.findall("(?m)^VEXA_MEMORY=.*$", self.env_file()), [f"VEXA_MEMORY={memory}m"])
+                self.assertTrue(self.env_file().startswith(ENV + "\n"))
+                self.assertEqual(self.bots_at_once(), [f"exec -T vexa python3 - {number}"])
+                self.assertIn(f"env MAX_MEETINGS={number} VEXA_MEMORY={memory}m", (self.home / "env.log").read_text())
+
+    def test_going_back_to_one_meeting_gives_the_memory_back(self):
+        result = self.setup_sh(ENV + "\nMAX_MEETINGS=1\nVEXA_MEMORY=5500m\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(re.findall("(?m)^VEXA_MEMORY=.*$", self.env_file()), ["VEXA_MEMORY=2500m"])
+
+    def test_a_number_of_meetings_that_is_not_1_to_5_is_refused_before_anything_changes(self):
+        for value in ("0", "6", "10", "two", "1.5", "-1", " 2", '"2"'):
+            with self.subTest(value):
+                text = ENV + f"\nMAX_MEETINGS={value}"  # no newline at the end: not even that is added
+                result = self.setup_sh(text, 99999)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"whole number from 1 to 5", result.stderr)
+                self.assertEqual(self.env_file(), text)
+                self.assertFalse((self.home / "docker.log").exists())
+
+    def test_too_little_free_memory_is_refused_before_anything_changes(self):
+        for available in (3999, 0, None):  # 3 meetings need 3000 MB more and 1000 MB to spare
+            with self.subTest(available):
+                text = ENV + "\nMAX_MEETINGS=3\nVEXA_MEMORY=4000m"
+                result = self.setup_sh(text, available)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b"needs 4000 MB of free memory", result.stderr)
+                self.assertEqual(self.env_file(), text)
+                self.assertFalse((self.home / "docker.log").exists())
+
+    def test_running_it_again_is_not_refused_for_the_memory_it_already_holds(self):
+        self.assertEqual(self.setup_sh(ENV + "\nMAX_MEETINGS=3\n", 4000).returncode, 0)
+        first = self.env_file()
+        result = self.setup_sh(first, 10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_file(), first)
+
+    def test_the_notetaker_is_given_its_lists_and_limit(self):
+        services = compose_services()
+        self.assertIn("./privacy.py:/app/privacy.py:ro", services["notetaker"])
+        self.assertIn("MAX_MEETINGS: ${MAX_MEETINGS:-1}", services["notetaker"])
+        self.assertIn("mem_limit: ${VEXA_MEMORY:-2500m}", services["vexa"])
 
     def test_changes_nothing_during_a_meeting(self):
         self.assertEqual(self.deploy(state="busy").returncode, 1)

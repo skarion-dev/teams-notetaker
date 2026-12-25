@@ -8,9 +8,11 @@ what you see differs, what you see is right; note it in the pull request.
 
 ## 1. What this is
 
-The repository holds a notetaker (a bot that joins a Teams meeting on request) and Cortex (which stores and reviews
+The repository holds a notetaker (a bot that joins Teams meetings) and Cortex (which stores and reviews
 communications). Your job is the other way into Cortex: reading what Microsoft 365 already holds. The code is
 `cortex/cortex/graph.py`.
+The notetaker's own use of Graph, to join meetings (`deploy/org_meetings.py`), is separate and has its own app; see
+[OPERATIONS](OPERATIONS.md#protect-the-microsoft-access).
 
 | Read | For |
 |---|---|
@@ -30,11 +32,11 @@ and, for the last commands, Docker with Compose. Commands are for macOS or Linux
 git clone https://github.com/skarion-dev/teams-notetaker.git
 cd teams-notetaker
 python3 -m unittest
-node --test deploy/test_teams_patch.cjs
+node --test deploy/test_teams_patch.cjs deploy/test_which_meeting.cjs
 ```
 
-Expected: `OK` from the first and `fail 0` from the second. The first uses stand-ins for Docker and takes under a
-minute.
+Expected: `OK` from the first and `fail 0` from the second. The first uses stand-ins for Docker and takes a few
+minutes at most.
 
 ```sh
 cd cortex

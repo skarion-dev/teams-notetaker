@@ -1,22 +1,96 @@
 # Operations
 
-Commands run on the server in `~/teams-notetaker/deploy` unless said otherwise. None of this has been done on the
-server yet. The Cortex backup, restore and turn-off commands were run once on a development machine with the deploy
+Commands run on the server in `~/teams-notetaker/deploy` unless said otherwise. The Cortex steps have not been done on
+the server yet. The Cortex backup, restore and turn-off commands were run once on a development machine with the deploy
 compose file.
 
-## First deploy of this change (Cortex off)
+## Upgrade to private lists and several meetings
+
+Merge when no meeting is on. After this deploy, without anyone doing anything:
+
+- The default private words take effect at once for calendar joining and for meetings people start. Meetings with those
+  words in the title are no longer joined. Check the lists on the page.
+- An existing calendar connection is switched to meeting-by-meeting approval.
+- The notetaker stays at one meeting at a time.
+
+Then check, in test meetings: join, speak, pause, speak, resume, leave, and that the saved transcript has no words from
+the pause. A meeting titled with a private word, started by someone in the organisation, is not joined.
+
+## First deploy of Cortex's code (Cortex off)
 
 1. Check that `.env` on the server has no `COMPOSE_PROFILES` line.
 2. Merge to `main` when no meeting is on. CI must pass, Cortex's tests included, or nothing is deployed.
-3. The server runs the deploy script it already has, which copies `notetaker.py` and `deploy/` only. The new script is
-   part of `deploy/`, so `cortex/` arrives with the next deploy, not this one.
+3. A server with an older deploy script copies `notetaker.py` and `deploy/` only. The new script is part of `deploy/`,
+   so `cortex/` then arrives with the next deploy.
 
 Then check:
 
 - The run in Actions ends with `deployed`.
-- `docker compose ps` shows `notetaker`, `postgres`, `vexa` and `whisper` running, and no Cortex service.
+- `docker compose ps` shows `bangla`, `notetaker`, `postgres`, `vexa` and `whisper` running, and no Cortex service.
 - `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18500/` prints `401`.
 - In a test meeting: join, speak, pause, speak, resume, leave. The saved transcript has no words from the pause.
+
+## Several meetings at once
+
+The default is 1. An earlier note in `setup.sh` said this server could not carry two, so measure first.
+
+1. During a real meeting run:
+
+   ```bash
+   free -m
+   nproc
+   docker stats --no-stream
+   ```
+
+   Write down the memory and processor use of `vexa` and `whisper`, the free memory, and what the production databases
+   on the same server use.
+2. Set `MAX_MEETINGS=2` in `.env` (1 to 5).
+3. Run `sh setup.sh` when no meeting is on. It refuses, and changes nothing, without enough free memory: 1500 MB per
+   extra meeting plus 1000 MB. The 1500 MB is an estimate, never measured with two real calls.
+4. Hold two test meetings at once. Check how late the text is, that pausing one does not pause the other, and that each
+   saved transcript holds only its own meeting. Watch `free -m`, `docker stats` and the databases.
+5. To go back, set `MAX_MEETINGS=1` and run `sh setup.sh` when no meeting is on.
+
+- A meeting that people start while the notetaker is at the limit is tried again for 10 minutes after it starts, then
+  missed.
+- All meetings share one speech model, so text comes later.
+- The Bangla rewrite waits until no meeting is on, and audio older than a day is deleted unrewritten.
+
+## Bangla rewrite
+
+The `bangla` service needs two models in `~/teams-notetaker/models`; the top of `deploy/bilingual.py` says which. It
+works only while no meeting is on. If it fails 3 times, or the audio is older than a day, the audio is deleted and the
+live transcript stays. See `docker compose logs --tail 50 bangla`.
+
+## Protect the Microsoft access
+
+This is the app that lets the notetaker join meetings people start. It is not Cortex's Graph app.
+
+**What it can reach.** `Chat.Read.All` and `User.Read.All` reach the whole organisation. The code reads the recent chat
+lists of everyone except people on the private lists (guests and disabled accounts are not asked). Those lists carry a
+preview of each chat's last message, of which the code uses only the time. It reads messages only of meeting chats
+active in the last 10 minutes, and chat members only when the list of people or departments is not empty. Tell your
+people first.
+
+**Look after the secret.**
+
+- It is in `microsoft.json` in the panel volume, readable only by the file's owner, and the page never shows it.
+- Use an app registration for this alone, not shared with Cortex's Graph app. Give it only the two permissions:
+  connecting is refused if it has more. For an app already connected, extra ones are only reported on the page.
+- Give the secret a short lifetime and set a calendar reminder. To replace it: create a new secret in Entra, press
+  **Turn off** on the page, **Turn on** with the new one, then delete the old one in Entra.
+- If it leaks, delete the secret in Entra at once.
+- Anyone with the page's shared password can change the private lists, so give it to few people.
+- Conditional Access for workload identities can limit where the app signs in from. It needs an extra Microsoft licence;
+  check the current licence terms.
+
+**Narrower options.** None of these has been tried here.
+
+| Option | What it costs |
+|---|---|
+| A calendar link instead | Needs no Microsoft permission, but covers only that calendar |
+| Microsoft's per-chat permission (`ChatMessage.Read.Chat`) | Needs a Teams app installed in each chat, so it cannot see every new meeting |
+| Meeting call events (`OnlineMeetings.Read.All`) | Needs each meeting's link beforehand and a public webhook |
 
 ## Turn Cortex on
 
@@ -118,7 +192,7 @@ delete its line from `.env` and run `sh setup.sh` when no meeting is on.
 
 ## Turn on Graph
 
-The `cortex-graph` service reads from Microsoft 365. It is off unless asked for, has never run on the server or against
+The `cortex-graph` service reads from Microsoft 365 for Cortex. It is not what joins meetings. It is off unless asked for, has never run on the server or against
 a tenant, and needs the Entra app, permissions and approved test users of the
 [developer guide](DEVELOPER_GUIDE.md). Cortex must be on.
 
@@ -210,8 +284,8 @@ Limits:
 - Summaries of other records that used the deleted one as history are not rewritten. Open them and use
   **Retry / reanalyze**.
 - A backup made before the deletion still holds the item.
-- The notetaker's copy of the transcript stays in Vexa's database and on the notetaker page. There is no button to
-  remove it.
+- The notetaker's copy of the transcript stays. Delete it under **Saved transcripts** on the notetaker page. Deleting
+  there does not delete what was sent to Cortex.
 - The audit log keeps the record's identifier and what was done to it.
 
 ## Recover from failures
@@ -237,15 +311,16 @@ To stop only the sending and keep Cortex running, remove `CORTEX_NOTICE` and run
 
 ## Trial a multilingual speech model (untested)
 
-The model in use, `Systran/faster-whisper-small.en`, understands English only. A candidate is the multilingual model of
+The model in use for live text, `Systran/faster-whisper-small.en`, understands English only. Bangla is written only
+after the meeting (see [Bangla rewrite](#bangla-rewrite)). A candidate is the multilingual model of
 the same size. Nobody has tried it here: its accuracy on Bangla and mixed speech, its speed and its memory use on this
 server are unknown.
 
 1. Note the current `WHISPER_MODEL` line in `.env`.
 2. Set `WHISPER_MODEL=Systran/faster-whisper-small`.
-3. Run `docker compose up -d whisper`. The first start downloads the model.
+3. Run `docker compose up -d whisper bangla`. The first start downloads the model.
 4. In a test meeting check text quality, delay, `docker compose ps` and `docker compose logs --tail 50 whisper`.
-5. To go back, restore the old line and run `docker compose up -d whisper`.
+5. To go back, restore the old line and run `docker compose up -d whisper bangla`.
 
 Cortex receives only the text, so what this model gets wrong cannot be recovered there.
 
@@ -255,4 +330,5 @@ Cortex receives only the text, so what this model gets wrong cannot be recovered
 2. Revert the change in Git and merge the revert to `main`. The deploy puts the earlier code back.
 3. Check the same things as after the first deploy.
 
-Volumes and `.env` are not touched by a rollback. To return later, merge again; Cortex's data is still in its volume.
+Volumes and `.env` are not touched by a rollback. Rolling back to code without the private lists also removes their
+protection. That code does not turn calendar meetings on one by one, so on the page turn the calendar off and on again. To return later, merge again; Cortex's data is still in its volume.

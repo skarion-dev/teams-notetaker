@@ -4,7 +4,8 @@ Two parts share this repository.
 
 - **Notetaker** (`notetaker.py`, `deploy/`): a [Vexa](https://github.com/Vexa-ai/vexa) bot that joins Microsoft Teams
   meetings and keeps their transcripts, with Pause, Resume and Leave. It joins a pasted link and, when set up, the
-  meetings of a calendar and the meetings people in your organisation start.
+  meetings of a calendar and the meetings people in your organisation start. It can also save each call's audio and
+  transcript to SharePoint, filed by candidate.
 - **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
   People can sign in with Microsoft, with roles and access per candidate, once that is set up.
 
@@ -15,24 +16,28 @@ flowchart LR
   T[Teams meeting] <--> V[Vexa bot]
   V -->|audio| R[pause relay in notetaker.py]
   R --> W[Whisper speech model]
-  R -->|audio, until rewritten| B[Bangla and English rewrite]
+  R -->|meeting audio| B[bilingual.py: Bangla rewrite and recording]
   V --> D[(Vexa database)]
   P -->|join, pause, leave| V
   D -->|transcripts| P
   B -->|rewritten transcripts| P
   D -.->|finished meeting text, only when switched on| C[Cortex API]
+  B -.->|recording, only when switched on| A[archive.py]
+  D -.->|transcripts| A
+  A -.-> SP[SharePoint site]
   C --> S[(Cortex data volume)]
   K[Cortex worker] <--> S
 ```
 
 The only link between the two is that the notetaker can send the text of a finished meeting to Cortex. No audio is
-sent. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+sent to Cortex. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Status
 
 | Part | State |
 |---|---|
 | Notetaker | In use. The private meeting lists, several meetings at once and sending to Cortex have not been tried on real meetings. |
+| Saving to SharePoint | Built. Off until switched on. Tested against a stand-in only, never a real Microsoft tenant. |
 | Cortex | Built and tested on synthetic data. Not live. Off unless switched on. No real speech or language model and no live Microsoft Graph has been tried. |
 
 What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
@@ -42,9 +47,9 @@ What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
 | Path | What it is |
 |---|---|
 | `notetaker.py` | The notetaker page, the pause relay, joining and the sending to Cortex. Python standard library only. |
-| `deploy/` | The server: compose file, setup and deploy scripts, joining from Microsoft 365 (`org_meetings.py`), the private meeting lists (`privacy.py`), the Bangla rewrite (`bilingual.py`), the changes to Vexa's bot, `check.py`. |
+| `deploy/` | The server: compose file, setup and deploy scripts, joining from Microsoft 365 (`org_meetings.py`), the private meeting lists (`privacy.py`), the Bangla rewrite and the recording (`bilingual.py`), saving to SharePoint (`archive.py`), the changes to Vexa's bot, `check.py`. |
 | `cortex/` | Cortex: API, web page, worker, Graph polling, desktop dictation, scripts and tests. See [cortex/README.md](cortex/README.md). |
-| `test_*.py`, `deploy/test_*.cjs` | Tests for the notetaker, the rewrite, the joining, the lists, the deploy scripts and the bot changes. |
+| `test_*.py`, `deploy/test_*.cjs` | Tests for the notetaker, saving to SharePoint, the recording and rewrite, the joining, the lists, the deploy scripts and the bot changes. |
 | `.github/workflows/ci-cd.yml` | Tests, then deploy. |
 | `docs/` | [Developer guide](docs/DEVELOPER_GUIDE.md), [plan](docs/PLAN.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md). |
 
@@ -72,13 +77,14 @@ one-to-one calls, are not joined by the Microsoft 365 way. Before connecting it,
 - It is in one meeting at a time unless the server is set up for more, see
   [Several meetings at once](docs/OPERATIONS.md#several-meetings-at-once).
 - The live text is English only. After a meeting where someone spoke Bangla, the transcript is rewritten in Bangla and
-  English and replaces the live one. This waits until no meeting is on.
+  English and replaces the live one. This waits until no meeting is on, and needs two models on the server
+  (`deploy/bilingual.py`).
 - Each meeting's text stays under **Saved transcripts**, newest first: open one to read it, press **Download .txt**, or
-  press **Delete** to remove its text for good. When sending to Cortex is on, a meeting is also marked
+  press **Delete** to remove its text from the server for good. When sending to Cortex is on, a meeting is also marked
   **Sent to Cortex** or **Refused by Cortex**.
 
-Tell the people in your meetings that they are transcribed. Connect a calendar only on the notetaker page, not in Vexa
-itself: the page is what leaves private meetings out.
+Tell the people in your meetings that they are transcribed, and recorded and stored if saving is on. Connect a
+calendar only on the notetaker page, not in Vexa itself: the page is what leaves private meetings out.
 
 ## Meetings it never joins by itself
 
@@ -106,6 +112,28 @@ Limits:
 - If the file holding the lists cannot be read, nothing is joined by itself until the lists are saved again.
 - Anyone in a meeting can still remove the notetaker from it.
 
+## Save calls to SharePoint
+
+Off until you turn it on under **Save calls to SharePoint** on the notetaker page
+([setup](docs/OPERATIONS.md#turn-on-saving-to-sharepoint)). From then on each finished call is saved once to one
+SharePoint site:
+
+| Where | What |
+|---|---|
+| `Calls/2026/2026-12-24 1430 Interview Jane Doe (17)/` | `audio.m4a` (or `audio.wav`) and `transcript.txt` |
+| `Candidates/Jane Doe/` | A `.url` link to that folder, one for each call about this person. The files are not copied. |
+
+- **Candidates.** Enter them on the page, one per line, `Name, other spelling`. Cortex is not needed. A name of two
+  words or more that is in the meeting's title, or is a speaker's name, files the call by itself.
+- **Unclear names.** A first name, a name only said aloud, or one that two candidates share is not filed. Under
+  **Saved transcripts** the call asks **About X?** Press **Yes** or **No**. You can also **Remove** a candidate or
+  **Add candidate**. Once you have decided, automatic matching leaves that call alone.
+- **Later names.** Saving the list also matches earlier saved calls that are filed under nobody and not reviewed.
+- **On the page.** A stored call has **Open in SharePoint**, and says so while it is saving or has no audio.
+- **Paused** speech is in neither the recording nor the transcript.
+
+Private meetings are never joined automatically, so they are not saved; a pasted link is always joined and saved.
+
 ## If something goes wrong
 
 | Problem | What to do |
@@ -114,6 +142,7 @@ Limits:
 | "Paste a Microsoft Teams meeting link" | Outlook may have wrapped the link in a `safelinks` address. Copy it from Teams. |
 | Status goes back to "Not in a meeting" | The bot could not get in. Check the link, or whether the host's organisation blocks bots. |
 | In the meeting but no text | Wait for "Transcribing" in the status line. The live text is English only. |
+| A call is not in SharePoint | See [failures](docs/OPERATIONS.md#recover-from-failures). Calls from before switch-on are never saved. |
 | It did not join by itself | Read the Microsoft or calendar line on the page: it shows problems and how many private meetings were left out. It may have been in as many meetings as it can be. Paste the link. |
 | Bangla was not rewritten | It waits until no meeting is on. See [Bangla rewrite](docs/OPERATIONS.md#bangla-rewrite). |
 | Text arrives late | Speech is processed on the server's own processor. It lags when the server is busy; `base.en` is faster (see below). |
@@ -241,9 +270,13 @@ with `base.en`, both with names and silence skipping.
 - The same meeting could get two bots when one was joined by a short `/meet/` link and the other by the long link, and
   their titles differ or the link was pasted by hand.
 - A few seconds of text are lost around each pause.
-- Meeting audio is kept on the server until the Bangla rewrite has looked at it, then deleted. Audio older than a day is
-  deleted without being rewritten. Paused speech is blanked.
+- Meeting audio is kept on the server until the Bangla rewrite has looked at it. With saving off it is then deleted.
+  With saving on it is deleted once a recording has been made, and the recording is kept on the server until SharePoint
+  has it. Audio older than a day is not rewritten. Paused speech is blanked.
 - Transcripts are kept in Vexa's database, rewritten ones beside the notetaker's state, until someone deletes them.
+- Everyone who can open the SharePoint site can read and hear every call. Choose the site's members to match.
+- **Delete** on the notetaker page leaves the SharePoint copy. Delete that in SharePoint.
+- Nothing from before saving was switched on is stored, also not later.
 - Vexa saves raw meeting audio for its own debugging by default, even with recording off.
   `deploy/setup.sh` switches that off, so run it again after any reinstall or upgrade.
 - Every container is memory-capped.
@@ -259,6 +292,7 @@ with `base.en`, both with names and silence skipping.
 GitHub runs these. From the repository root:
 
 ```bash
+pip install numpy av   # without them the recording tests are skipped
 python3 -m unittest -v
 node --test deploy/test_teams_patch.cjs deploy/test_which_meeting.cjs
 ```

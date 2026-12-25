@@ -54,13 +54,15 @@ The default is 1. An earlier note in `setup.sh` said this server could not carry
 - A meeting that people start while the notetaker is at the limit is tried again for 10 minutes after it starts, then
   missed.
 - All meetings share one speech model, so text comes later.
-- The Bangla rewrite waits until no meeting is on, and audio older than a day is deleted unrewritten.
+- The Bangla rewrite waits until no meeting is on, and audio older than a day is not rewritten. It is deleted, with
+  saving to SharePoint on only once a recording has been made.
 
 ## Bangla rewrite
 
 The `bangla` service needs two models in `~/teams-notetaker/models`; the top of `deploy/bilingual.py` says which. It
-works only while no meeting is on. If it fails 3 times, or the audio is older than a day, the audio is deleted and the
-live transcript stays. See `docker compose logs --tail 50 bangla`.
+rewrites only while no meeting is on. If it fails 3 times, or the audio is older than a day, the live transcript stays.
+The audio is then deleted; with saving to SharePoint on, only once a recording has been made (tried for up to a week).
+See `docker compose logs --tail 50 bangla`.
 
 ## Protect the Microsoft access
 
@@ -234,6 +236,77 @@ To stop syncing, set `GRAPH_ENABLED=false` and run `docker compose up -d cortex-
 `COMPOSE_PROFILES=cortex` and run the workflow; what it imported stays. Remove the credentials from `.env` and delete
 the secret in Entra when testing ends.
 
+## Turn on saving to SharePoint
+
+Nothing to change on the server: it is set up on the notetaker page, once this code is deployed. It has never been
+tried against a real Microsoft tenant.
+
+Before you start:
+
+- Tell the people in your meetings that they are recorded and that the recording is stored.
+- Pick a SharePoint site that only the right people can open. Everyone who can open it can hear the calls.
+- Check the server's disk (`df -h`). Recordings wait there while SharePoint cannot be reached.
+
+1. In [Entra](https://entra.microsoft.com) register an app, "Skarion Call Storage", for this organisation only. Use a
+   separate app from the one that joins meetings.
+2. API permissions, Add a permission, Microsoft Graph, **Application** permissions: `Sites.Selected` only. Grant admin
+   consent. On its own this gives access to no site.
+3. Give the app write access to the one site
+   ([site: Create permission](https://learn.microsoft.com/en-us/graph/api/site-post-permissions)). An administrator
+   (SharePoint Administrator or higher) who is a member of the site signs in to
+   [Graph Explorer](https://developer.microsoft.com/graph/graph-explorer) and consents to `Sites.FullControl.All`.
+   First get the site's id:
+
+   ```
+   GET https://graph.microsoft.com/v1.0/sites/yourcompany.sharepoint.com:/sites/YourSite
+   ```
+
+   Then, with that id:
+
+   ```
+   POST https://graph.microsoft.com/v1.0/sites/{id}/permissions
+
+   {"roles": ["write"],
+    "grantedToIdentities": [{"application": {"id": "APP ID", "displayName": "Skarion Call Storage"}}]}
+   ```
+
+   `APP ID` is the app's Application (client) ID. A success is `201 Created`.
+4. Certificates & secrets, New client secret. Copy its **Value** at once. Note when it expires.
+5. For alerts (optional): in a Teams channel open Workflows, choose "When a Teams webhook request is received", and
+   copy the link. Keep it private: anyone with it can post there.
+6. On the notetaker page, under **Save calls to SharePoint**, paste the tenant ID, client ID, secret Value, site link
+   and alert link. Tick that people are told, and press **Turn on**.
+
+Turning on makes the folders `Calls` and `Candidates`, which shows the app can write, and sends a test alert. If either
+fails, nothing is saved and the page says why.
+
+### Check with a test call
+
+Start the call after turning on: earlier calls are never saved. Add a test candidate with a two-word name, and put that
+name in the meeting's title or join under it.
+
+1. Join with the notetaker, speak, pause, speak, resume, say a few words in Bangla, leave.
+2. A few minutes later (longer with Bangla) the call under **Saved transcripts** has **Open in SharePoint**.
+3. `Calls/<year>/` has one folder with `audio.m4a` and `transcript.txt`. Play the recording to the end. It has no
+   paused speech. Voices are in order and can be understood.
+4. If the file is `audio.wav`, the `.m4a` could not be made: see `docker compose logs bangla` for `no m4a`.
+5. `Candidates/<name>/` has a link that opens that folder.
+6. The alert channel got the test message.
+7. `docker compose logs --tail 50 notetaker bangla` shows no `not saved` lines.
+8. Delete the test call on the page and in SharePoint, and remove the test candidate from the list.
+
+### Replace the secret
+
+Secrets expire. Before or after that, make a new secret in Entra, press **Change details** on the page, paste
+everything again with the same site link, and press **Save details**. Paste the alert link again too: left empty, alerts
+stop. **Do not press Turn off** to do this. It deletes the recordings not yet uploaded, and calls from before the next
+switch-on are never saved. Delete the old secret in Entra afterwards.
+
+### Turn saving off
+
+Press **Turn off** on the page. Recordings not uploaded yet are deleted, and calls not saved yet are never saved. What
+is in SharePoint stays. The candidate list stays. Then delete the app, or its secret, in Entra.
+
 ## Back up Cortex
 
 The backup is made inside the container and then copied out. It is safe while the services run.
@@ -300,6 +373,20 @@ Limits:
 | "Refused by Cortex" | It is not tried again. Download the text and import it by hand. |
 | `partial` or `error` in Sync health | Run `--check` (see [Turn on Graph](#turn-on-graph)) and look up its line in the [developer guide](DEVELOPER_GUIDE.md). |
 | Cortex data is damaged | Restore the latest backup. |
+
+Saving to SharePoint (`docker compose logs --tail 50 notetaker bangla`):
+
+| Symptom | What to do |
+|---|---|
+| "Microsoft refuses the app's sign-in" | [Replace the secret](#replace-the-secret). Waiting recordings are then uploaded. |
+| "No longer allowed to write to the SharePoint site" | Grant write again (step 3 of [turning on](#turn-on-saving-to-sharepoint)). |
+| "The SharePoint site can no longer be found" | Restore the site. Moving to another site: **Change details**; earlier calls stay in the old one. |
+| "Finished calls not saved to SharePoint yet" | Read the logs. Check that `bangla` and `vexa` run. It is retried by itself. |
+| "Calls could not be checked or saved for over an hour" | Run `docker compose ps`. Usually Vexa or the network. |
+| "Calls saved with their text but without audio" | No audio reached the server, or no recording could be made within a week. See the `bangla` log. |
+| `meeting N: no m4a` in the `bangla` log | A `.wav` is saved instead. Report it: the image's `av` package did not work. |
+| The disk fills up | Fix the access problem so that waiting recordings upload. **Turn off** deletes them. |
+| A call is filed under the wrong person | Press **Remove** by the name on the page. The original stays in `Calls`. |
 
 ## Turn Cortex off
 

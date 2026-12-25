@@ -3,7 +3,7 @@
 One repository, two parts:
 
 - **Notetaker** (`notetaker.py`, `deploy/`): a bot that joins Teams meetings (a pasted link, a calendar, or meetings
-  people start) and saves their transcripts. Live.
+  people start) and saves their transcripts. Live. It can also save calls to SharePoint (built, not proven live).
 - **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
   A pilot with per-person sign-in and access rules. Not live.
 
@@ -71,13 +71,27 @@ Not verified:
 The next steps are the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.md), and the Graph trial with test
 users, in the [developer guide](DEVELOPER_GUIDE.md).
 
+## Saving calls to SharePoint (built, not proven live)
+
+Each call's audio and transcript are saved to one SharePoint site and linked from a folder for each candidate. Filing
+by candidate uses a list kept on the notetaker page and works without Cortex.
+
+- Tested with automated tests against a stand-in for Microsoft Graph only, never a real tenant.
+- The audio library (`av`) in the bot server's image, used by `bangla`, is unverified there. A `.wav` is made if it
+  fails.
+- Not verified: a real call saved end to end, the site permission steps, the Teams alert link, and memory and time for
+  long recordings on the server.
+
+Next: turn it on and run the [test call](OPERATIONS.md#check-with-a-test-call).
+
 ## Capabilities
 
 | Capability | Now | Needed before production |
 |---|---|---|
 | Joining Teams meetings | Notetaker bot joins as a guest: pasted link, calendar, or meetings people start | Recording and consent approval |
 | Private meetings | Lists of title words, people and departments stop it joining by itself | A trial on a real tenant; per-person access to transcripts |
-| Automatic recording of every call | Not built. The notetaker joins only meetings it can see, and audio is deleted after the rewrite | See [TEAMS.md](../cortex/docs/TEAMS.md) |
+| Audio and transcript in SharePoint | Built, off by default; only calls the bot is in | Live test, retention policy |
+| Recording calls the bot is not in | Not built. The notetaker joins only meetings it can see | See [TEAMS.md](../cortex/docs/TEAMS.md) |
 | Cortex web page and API | Built, per-person sign-in and access rules; shared administrator token remains | Real tenant, HTTPS address, browser acceptance testing |
 | Audio transcription in Cortex | faster-whisper code path, not on the server | Real audio, model and capacity evaluation |
 | Bangla in notetaker transcripts | Rewritten after the meeting; live text is English only | Measured accuracy on real meetings |

@@ -17,11 +17,11 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from org_meetings import GRAPH, ID, LOGIN, Refused, iso
+from org_meetings import GRAPH, ID, LOGIN, Refused
 
 LOOK_EVERY = 60  # seconds between rounds, and the first wait after a failure
 LONGEST_GAP = 3600  # between tries when a call keeps failing

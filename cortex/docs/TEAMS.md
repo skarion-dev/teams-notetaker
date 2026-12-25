@@ -1,8 +1,9 @@
 # Microsoft Teams: integration and recording feasibility
 
-Two things are separate here. The notetaker in this repository joins a meeting as a guest when someone asks it to, and
-its transcript can be sent to Cortex. This page is about the other route: Cortex reading what Microsoft 365 already
-holds, and automatic recording. None of it has been run against a live tenant. On the server it is off unless switched on.
+Two things are separate here. The notetaker in this repository joins meetings as a guest: from a pasted link and, when
+set up, by itself from a calendar or when people in the organisation start one. Its transcript can be sent to Cortex.
+This page is about the other route: Cortex reading what Microsoft 365 already holds, and automatic recording. None of it
+has been run against a live tenant. On the server it is off unless switched on.
 
 ## Stage A: existing artifact ingestion (implemented, tested only with a stand-in)
 
@@ -37,8 +38,8 @@ Validate native Teams recording settings and meeting templates/policies with Tea
 
 ## Stage C: company-owned visible Teams bot with Microsoft's media APIs (blocking investigation; not built)
 
-The notetaker is a browser-based guest bot. It joins only on request and is not a policy-recording application, so it
-does not give the coverage this stage is about.
+The notetaker is a browser-based guest bot. Even when set up to join by itself it is not a policy-recording application,
+so it does not give the coverage this stage is about.
 
 Build a separate C#/.NET Windows-hosted service only after Microsoft platform eligibility is confirmed. Study the official Graph communications SDK and policy recording sample; samples do not establish production certification or permission to record. Ask Microsoft whether an internal custom policy-recording application is eligible for certification/support in your tenant. Ordinary online-meeting bots cannot guarantee coverage of unscheduled peer-to-peer calls. Do not implement silent endpoint audio capture to fill gaps.
 

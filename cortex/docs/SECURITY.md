@@ -10,8 +10,10 @@ gates below are implemented and approved.
 - A strict content security policy and related headers; the pages insert content as text only.
 - Body size limits; audio uploads streamed to disk, and refused before reading without a token.
 - Manual deletion of a record with its derived data, and a backup and restore script.
-- An audit log of ingest, record and media reads, reviews, corrections and deletions.
-- Imported records and model output treated as untrusted; model results must quote their source segment.
+- An audit log of ingest, record and media reads, reviews, corrections and deletions. Listing, searching and Ask are not
+  logged, although Ask returns transcript text.
+- Imported records and model output treated as untrusted; proposed commitments, decisions and concerns must quote their
+  source segment. Summaries, translations and classification are not checked against it.
 - Meetings leave the notetaker only when the operator sets `CORTEX_NOTICE=confirmed`.
 
 ## Still required

@@ -11,6 +11,7 @@ transcription or hosted model service. How it runs beside the notetaker is in th
 | `cortex/api.py`, `cortex/static/` | API and web page |
 | `cortex/store.py` | SQLite database and files; delete |
 | `cortex/worker.py` | Job processing with recovery |
+| `cortex/web.py` | Security headers and request size limits |
 | `cortex/speech.py`, `cortex/intelligence.py` | Transcript parsing, optional speech recognition and local language model |
 | `cortex/graph.py` | Optional Microsoft Graph polling, off by default ([Teams](docs/TEAMS.md)) |
 | `desktop/flow.py` | Local microphone dictation window |
@@ -64,6 +65,16 @@ Read from the environment or `.env`.
 The server's deployment passes on only the two tokens and the two `CORTEX_LLM_*` settings, and the `GRAPH_*` settings
 to its Graph service alone.
 
+## API
+
+Send `Authorization: Bearer <token>`.
+
+| Token | Addresses |
+|---|---|
+| none | `GET /health` |
+| ingest or administrator | `POST /api/ingest/text` (JSON, see [the contract](../docs/ARCHITECTURE.md#the-notetaker-to-cortex-contract)), `POST /api/ingest/audio` (form) |
+| administrator | Everything else under `/api/`: candidates, communications, review, commitments, coverage, calls, ask and audit. The routes are in `cortex/api.py`. |
+
 ## Speech and language models
 
 ```sh
@@ -111,15 +122,18 @@ Two different setups:
 - A backup made before a deletion still holds the item.
 - The "do not import again" note left by a delete has no undo.
 - Delete is refused while the record's job runs.
+- No paging. Communications shows the newest 100 (search for older ones); Identity review, Commitments and Audit show
+  500 rows; Coverage shows 500 calls and 30 sync runs. Ask looks at the newest 1,000 ready records.
 - One machine: SQLite and a local folder. No rate limiting, encryption at rest or retention periods.
 - Search matches words; it does not match Bangla script with Romanized Bangla.
 
 ## Desktop dictation
 
 On Windows with Python, Tk and a microphone: `pip install -r desktop/requirements.txt` (it includes the other two
-requirement files), then `python -m desktop.flow` from this folder. Start, dictate (5 minutes at most), Stop,
-review, Copy. Nothing is uploaded or recorded in the background. A language model, if configured, can rewrite to
-English. Not tested on a real device.
+requirement files), then `python -m desktop.flow` from this folder. Start, dictate (5 minutes at most), Stop, review,
+Copy. Nothing is recorded in the background, and the audio stays on the computer. With a language model configured, the
+modes **english**, **polished email** and **polished Teams message** send the text to `CORTEX_LLM_URL`. Not tested on a
+real device.
 
 ## More
 

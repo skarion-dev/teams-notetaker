@@ -1,22 +1,24 @@
 # Operations
 
-Commands run on the server in `~/teams-notetaker/deploy` unless said otherwise. The Cortex steps have not been done on
-the server yet. The Cortex backup, restore and turn-off commands were run once on a development machine with the deploy
-compose file.
+Commands run on the server in `~/teams-notetaker/deploy` unless said otherwise. Cortex's code is on the server, but
+Cortex has not been switched on there. The Cortex backup, restore and turn-off commands were run once on a development
+machine with the deploy compose file.
 
 ## Upgrade to private lists and several meetings
 
-Merge when no meeting is on. After this deploy, without anyone doing anything:
+Deployed on 2026-12-25 (UTC). Since then, without anyone doing anything:
 
-- The default private words take effect at once for calendar joining and for meetings people start. Meetings with those
-  words in the title are no longer joined. Check the lists on the page.
+- The default private words apply to calendar joining and to meetings people start. Meetings with those words in the
+  title are no longer joined. Check the lists on the page.
 - An existing calendar connection is switched to meeting-by-meeting approval.
 - The notetaker stays at one meeting at a time.
 
-Then check, in test meetings: join, speak, pause, speak, resume, leave, and that the saved transcript has no words from
-the pause. A meeting titled with a private word, started by someone in the organisation, is not joined.
+Still to check, in test meetings: join, speak, pause, speak, resume, leave, and that the saved transcript has no words
+from the pause. A meeting titled with a private word, started by someone in the organisation, is not joined.
 
 ## First deploy of Cortex's code (Cortex off)
+
+Done on 2026-12-24. The steps are kept for a server set up again.
 
 1. Check that `.env` on the server has no `COMPOSE_PROFILES` line.
 2. Merge to `main` when no meeting is on. CI must pass, Cortex's tests included, or nothing is deployed.
@@ -185,6 +187,11 @@ Then copy it to another machine, for example with `scp SERVER:cortex-backup-<dat
 The archive holds every record in readable form. Keep it private, never in the repository, and delete old copies.
 Nothing makes backups on a schedule. It does not include `.env` or the notetaker's transcripts in Vexa's database.
 
+## Notetaker data has no backup
+
+Nothing backs up the notetaker. Its transcripts (volume `pgdata`) and the private lists, Microsoft settings and
+rewritten transcripts (volume `panel`) exist only on the server. Use **Download .txt** for a transcript you must keep.
+
 ## Restore Cortex
 
 This replaces everything in Cortex with the backup's contents. Take a fresh backup first. The third command deletes the
@@ -266,5 +273,18 @@ Cortex receives only the text, so what this model gets wrong cannot be recovered
 2. Revert the change in Git and merge the revert to `main`. The deploy puts the earlier code back.
 3. Check the same things as after the first deploy.
 
-Volumes and `.env` are not touched by a rollback. Rolling back to code without the private lists also removes their
-protection. That code does not turn calendar meetings on one by one, so on the page turn the calendar off and on again. To return later, merge again; Cortex's data is still in its volume.
+Volumes and `.env` are not touched by a rollback.
+
+**Going back past the private lists and several meetings** (to a6d2c60 or earlier) needs one more step: that code cannot
+read the present `state.json` and does not start. Just before merging the revert, when no meeting is on, run the
+commands below. They forget any pause. Not tried yet.
+
+```bash
+docker compose stop notetaker
+docker compose run --rm --no-deps notetaker rm -f /data/state.json
+```
+
+It also removes the lists' protection, and that code does not turn calendar meetings on one by one, so on the page turn
+the calendar off and on again.
+
+To return later, merge again; Cortex's data is still in its volume.

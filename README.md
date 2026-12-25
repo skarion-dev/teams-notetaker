@@ -46,13 +46,16 @@ What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
 | `cortex/` | Cortex: API, web page, worker, Graph polling, desktop dictation, scripts and tests. See [cortex/README.md](cortex/README.md). |
 | `test_*.py`, `deploy/test_*.cjs` | Tests for the notetaker, the rewrite, the joining, the lists, the deploy scripts and the bot changes. |
 | `.github/workflows/ci-cd.yml` | Tests, then deploy. |
+| `graphify-out/` | A map of the code: [report](graphify-out/GRAPH_REPORT.md), `graph.html` to look at, `graph.json` for tools. See [Code map](docs/DEVELOPER_GUIDE.md#code-map). |
 | `docs/` | [Developer guide](docs/DEVELOPER_GUIDE.md), [plan](docs/PLAN.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md). |
 
 **Developing, or connecting Microsoft Graph?** Start with the [developer guide](docs/DEVELOPER_GUIDE.md).
 
 ## Use the notetaker
 
-Open the notetaker page and sign in. Whoever runs the server gives you the address and the sign-in.
+Open the notetaker page and sign in. Whoever runs the server gives you the address and the sign-in. The password is
+`PANEL_PASSWORD` in `deploy/.env` on the server; to change it, edit that line and run `docker compose up -d notetaker`.
+In Teams the bot is called "Skarion Notetaker".
 
 It joins a meeting in one of three ways:
 
@@ -117,7 +120,7 @@ Limits:
 | It did not join by itself | Read the Microsoft or calendar line on the page: it shows problems and how many private meetings were left out. It may have been in as many meetings as it can be. Paste the link. |
 | Bangla was not rewritten | It waits until no meeting is on. See [Bangla rewrite](docs/OPERATIONS.md#bangla-rewrite). |
 | Text arrives late | Speech is processed on the server's own processor. It lags when the server is busy; `base.en` is faster (see below). |
-| A name is spelled wrong | Add it to `NAMES` in `.env`, then run `docker compose up -d notetaker`. |
+| A name is spelled wrong | Add it to `NAMES` in `.env`, then run `docker compose up -d notetaker bangla`. |
 
 ### "Unverified bot" and Admit
 
@@ -202,19 +205,26 @@ with a message saying so. Translation and commitment extraction need a language 
 
 ## Deploy from GitHub
 
-The code is in `skarion-dev/teams-notetaker`. Every push and pull request runs the tests. A push to `main` that passes
-all of them, Cortex's included, is put on the server by `deploy/ci-deploy.sh`. It changes nothing while the notetaker
-is in a meeting, and it fails the run if the page does not come back up. If only Cortex fails, the notetaker is still
-deployed and the run is marked failed. To run it again: Actions, CI/CD, **Run workflow**. Do not add the notetaker to
-a meeting while a deploy is running.
+The code is in `skarion-dev/teams-notetaker`. Every pull request and every push to `main` runs the tests. A push to
+`main` that passes all of them is put on the server by `deploy/ci-deploy.sh`. If any test fails, Cortex's included,
+nothing is deployed.
+
+- It changes nothing if the notetaker is in a meeting when it starts. It looks only once, and if the page does not
+  answer it goes ahead. The notetaker can join by itself during a deploy, so deploy when no meeting is on or about to
+  start.
+- It fails the run if the page does not come back up.
+- If Cortex does not build or start on the server, the notetaker is still deployed and the run is marked failed.
+- To run it again: Actions, CI/CD, **Run workflow**.
 
 GitHub holds one secret, `DEPLOY_SSH_KEY`. On the server that key can run the deploy script and nothing else. What is
 merged to `main` is run on the server, so treat write access to `main` as access to the server. `deploy/publish.sh`
-creates the key (run it again to replace it). To cut GitHub off, delete the line ending `github-actions-notetaker` from
+creates or replaces the key. It also pushes your local `main` and starts a deploy, so run it from an up-to-date `main`
+when no meeting is on. To cut GitHub off, delete the line ending `github-actions-notetaker` from
 `~/.ssh/authorized_keys` on the server.
 
 `.env` (passwords and tokens) stays on the server only. Do not add it to the repository. This repository is public: no
-server details, credentials or real people's data go in it.
+credentials or real people's data go in it, and no more server details. The server's address is already in the deploy
+files.
 
 ## Manage it (on the server, in `~/teams-notetaker/deploy`)
 
@@ -223,7 +233,7 @@ server details, credentials or real people's data go in it.
 | See status | `docker compose ps` |
 | See errors | `docker compose logs --tail 50 vexa notetaker` |
 | See Cortex errors | `docker compose logs --tail 50 cortex-api cortex-worker` |
-| Turn off | `docker compose stop` |
+| Turn off | `docker compose stop` (the next deploy starts it again) |
 | Turn on | `docker compose start` |
 | Remove, keeping data | `docker compose down` |
 | Change the speech model | set `WHISPER_MODEL` in `.env`, then `docker compose up -d whisper bangla` |

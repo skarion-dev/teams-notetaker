@@ -16,7 +16,8 @@ A finished notetaker meeting can become a Cortex communication. Everything else 
    test in CI does hold back a deploy.
 2. Raw transcripts are never altered. Corrections, translations and analysis are kept beside them.
 3. AI output is a proposal. A person confirms candidate links and commitments.
-4. This repository is public. No server details, credentials, or real people's data go in it.
+4. This repository is public. No credentials or real people's data go in it, and no more server details than the deploy
+   files already hold.
 
 ## Notetaker: joining and privacy (built)
 
@@ -29,6 +30,8 @@ Verified:
 - The real Vexa v012 image, set up by `setup.sh` with a stand-in speech model and calendar, ran two bots side by side, with separate audio addresses and
   separate pause, and refused a third. Coming meetings with a private word in the title stayed switched off.
 
+It has been on the server since 2026-12-25 (UTC), at one meeting at a time.
+
 Not verified:
 
 - Two real Teams calls at once.
@@ -37,7 +40,7 @@ Not verified:
 
 Next: the upgrade checks and the measurements in [OPERATIONS.md](OPERATIONS.md#several-meetings-at-once).
 
-## Phase 1: one working system (built, not yet proven live)
+## Phase 1: one working system (built; Cortex not yet switched on)
 
 | Work | Done when |
 |---|---|
@@ -50,26 +53,25 @@ Next: the upgrade checks and the measurements in [OPERATIONS.md](OPERATIONS.md#s
 | Deletion and backup | One action removes a communication and what was derived from it; a backup can be restored |
 | Browser protection | Strict security headers; no way to run script from a transcript |
 
-Verified, on a development machine only:
+Verified, in CI or on a development machine only:
 
-- The automated tests, on synthetic data, with stand-ins for Docker on the server, Vexa, Whisper, the language model
-  and Microsoft Graph.
+- The automated tests, which pass on GitHub for every pull request and before every deploy, on synthetic data, with
+  stand-ins for Docker on the server, Vexa, Whisper, the language model and Microsoft Graph.
 - The Cortex image was built (with a temporary change for that machine's network) and run with the deploy compose
   file: health check, adding a text record, processing, backup, restore and turn-off.
 
 Not verified:
 
-- No build or run of the whole system: the bot, speech model and database were not started.
-- The CI workflow has not run with these changes.
+- Cortex has not been run together with the real bot, speech model and database.
 - No check against a live Vexa that finished meetings are found and sent correctly.
 - No real speech model or language model has been run in Cortex.
 - The `cortex-graph` service has not been run in a container.
 - No live Microsoft Graph tenant. The requests were compared with Microsoft's documentation only.
 - Sign-in has not been run against a real Entra tenant, and no acceptance test in a browser has been done on the server.
-- Nothing on the server.
+- Cortex on the server. Its code is there and it has never been switched on.
 
-The next steps are the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.md), and the Graph trial with test
-users, in the [developer guide](DEVELOPER_GUIDE.md).
+The next steps are the checks after the deploy and switching Cortex on, in [OPERATIONS.md](OPERATIONS.md), and the Graph
+trial with test users, in the [developer guide](DEVELOPER_GUIDE.md).
 
 ## Saving calls to SharePoint (built, not proven live)
 

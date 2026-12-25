@@ -21,8 +21,9 @@ approved.
 - Body size limits; audio uploads streamed to disk, and refused before reading from a caller who may not import.
 - Manual deletion of a record with its derived data, and a backup and restore script.
 - An audit log of sign-ins, access changes, ingest, record and media reads, questions asked (not their text), reviews,
-  corrections and deletions.
-- Imported records and model output treated as untrusted; model results must quote their source segment.
+  corrections and deletions. Listing and searching are not logged.
+- Imported records and model output treated as untrusted; proposed commitments, decisions and concerns must quote their
+  source segment. Summaries, translations and classification are not checked against it.
 - Meetings leave the notetaker only when the operator sets `CORTEX_NOTICE=confirmed`.
 
 ## Limits of the access rules

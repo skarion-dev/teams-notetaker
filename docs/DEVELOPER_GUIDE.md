@@ -23,6 +23,34 @@ The notetaker's own use of Graph, to join meetings (`deploy/org_meetings.py`), i
 | [SECURITY](../cortex/docs/SECURITY.md) | What must exist before real data |
 | [OPERATIONS](OPERATIONS.md) | Commands on the server |
 
+### Code map
+
+`graphify-out/` holds a graph of the code, made with [Graphify](https://github.com/Graphify-Labs/graphify): files,
+classes and functions, and what calls or imports what. Of the documents it has the headings and links, not the meaning.
+
+- [GRAPH_REPORT.md](../graphify-out/GRAPH_REPORT.md): the groups of related code and the most connected parts.
+- `graph.html`: download it and open it in a browser. It loads its drawing library from unpkg.com.
+- `graph.json`: for the `graphify` command and coding assistants.
+
+```sh
+pipx install graphifyy==0.9.133      # the name has two y's
+graphify explain "Outbox"            # one part and its neighbours
+graphify callers process_one         # every place that calls it
+graphify affected notetaker_state    # what a change to State in notetaker.py could reach
+```
+
+After changing code, refresh it from the repository root and commit the result. It runs on your computer and sends
+nothing anywhere:
+
+```sh
+GRAPHIFY_BACKEND=none graphify update .
+```
+
+The names of the groups were written by hand. After a change some may turn into the name of a file or function; put
+better ones in `graphify-out/.graphify_labels.json` and run `graphify cluster-only .`.
+
+It is a guide, not proof: a few connections are inferred, and calls between containers are not in it.
+
 ## 2. Set up your computer and run all tests
 
 You need Git, Python 3.11 (what Cortex's image runs), Python 3.13 (what the server runs the notetaker with), Node 22
@@ -31,12 +59,15 @@ and, for the last commands, Docker with Compose. Commands are for macOS or Linux
 ```sh
 git clone https://github.com/skarion-dev/teams-notetaker.git
 cd teams-notetaker
+pip install numpy av   # in a virtual environment; without them the recording tests are skipped
 python3 -m unittest
 node --test deploy/test_teams_patch.cjs deploy/test_which_meeting.cjs
+for f in deploy/*.js deploy/*.cjs; do node --check "$f"; done
+for f in deploy/*.sh; do sh -n "$f"; done
 ```
 
-Expected: `OK` from the first and `fail 0` from the second. The first uses stand-ins for Docker and takes a few
-minutes at most.
+Expected: `OK` from the first, `fail 0` from the second and nothing from the last two. The first uses stand-ins for
+Docker and takes a few minutes at most.
 
 ```sh
 cd cortex
@@ -48,8 +79,9 @@ ruff format --check .
 python -m pytest
 ```
 
-Expected: `All checks passed!`, every file `already formatted`, and every test passed. The tests need no network and
-no credentials, and they ignore any `GRAPH_*` values in your `.env`.
+Expected: `All checks passed!`, every file `already formatted`, and every test passed. CI does not check formatting, so
+run that line yourself. The tests need no network and no credentials, and they ignore any `GRAPH_*` values in your
+`.env`.
 
 ```sh
 cd ..
@@ -75,13 +107,13 @@ python -m scripts.demo
 uvicorn cortex.api:app --host 127.0.0.1 --port 8000
 ```
 
-Expected: `Synthetic record: <id> status: ready`, then the server starts. Open http://127.0.0.1:8000, enter the token,
-and find **Synthetic candidate follow-up** under **Communications**. With no language model configured it says that
-translation and commitments are unavailable.
+Expected: `Synthetic record: <id> status: ready`, then the server starts. Open http://127.0.0.1:8000, enter the token under
+**Use the administrator token**, and find **Synthetic candidate follow-up** under **Communications**. With no language
+model configured it says that translation and commitments are unavailable.
 
 | If | Do |
 |---|---|
-| `Configure an administrator token of at least 24 characters` | The value is not in `cortex/.env`, or you started from another folder. |
+| `That token was not accepted.` | The token you typed is not the one in `cortex/.env`, or that one has fewer than 24 characters, or your shell already sets another `CORTEX_ADMIN_TOKEN`. Restart `uvicorn` after changing it. |
 | `The demo record was deleted earlier` | It is not imported again by design. Delete `cortex/data` to start over. |
 | Port in use | Use another `--port`. |
 
@@ -222,7 +254,8 @@ syncing: still off (GRAPH_ENABLED and GRAPH_AUTHORIZED_POLICY are not both true)
 | `sign-in: failed (... AADSTS7000215)` | Wrong secret. Copy the Value of a new one. |
 | `sign-in: failed (... AADSTS7000222)` | The secret has expired. Make a new one. |
 | `sign-in: failed (... AADSTS700016)` or `AADSTS90002` | Wrong client ID, or wrong tenant ID ([codes](https://learn.microsoft.com/entra/identity-platform/reference-error-codes)). |
-| `sign-in: failed (ConnectError)` | Your network blocks `login.microsoftonline.com` or `graph.microsoft.com`. |
+| `sign-in: failed (ConnectError)` | Your network blocks `login.microsoftonline.com`. |
+| `user ...: failed (ConnectError)` | Your network blocks `graph.microsoft.com`. |
 | `not permitted ... Graph access to transcripts is turned off` | Step 6, transcript access. |
 | `not permitted ... no Teams application access policy` | Step 6, the policy, for that user. Wait 30 minutes. |
 | `not permitted ... most likely missing: <permission>` | Add it and grant admin consent. For the meeting APIs check the policy too. |
@@ -241,7 +274,7 @@ Only once step 4's approval exists. In `.env` set `GRAPH_ENABLED=true` and `GRAP
 python -m cortex.graph --once
 ```
 
-Expected, one line per user and feature:
+Expected, one line per user and feature. The lines do not name the user:
 
 ```
 meetings: ok: 1 imported; 0 errors
@@ -253,13 +286,13 @@ With the worker and `uvicorn` from step 3 running, see:
 - **Communications**: a record `Teams meeting` (its subject with meeting details on), `ready` once the worker has
   processed it, with speakers and times.
 - **Coverage**: under **Sync health** the same lines with their times. With call records on, each call is listed as
-  `unreconciled`; you link it to a record or give the reason by hand. Call records and transcripts are not matched
-  automatically.
+  `unreconciled`; to link it to a record or give the reason, choose the state, fill in **Review justification** (always
+  required) and press **Reconcile**. Call records and transcripts are not matched automatically.
 
 A `partial` run also logs `artifact_error` lines. Those and `error` lines name the HTTP status and Graph's error code.
-Nothing is retried within a run except
-throttling; the next run tries again. `python -m cortex.graph` without `--once` repeats every
-`GRAPH_POLL_SECONDS` (900) and looks back `GRAPH_LOOKBACK_DAYS` (7, at most 29).
+Within a run only throttled requests are retried, and recording downloads are not; the next run tries again.
+`python -m cortex.graph` without `--once` repeats every `GRAPH_POLL_SECONDS` (900) and looks back
+`GRAPH_LOOKBACK_DAYS` (7, at most 29).
 
 Recordings need speech recognition: `pip install -r requirements-ml.txt`, then run the worker; the first job downloads
 the model (set `CORTEX_ASR_MODEL=small` for a quick trial).
@@ -328,7 +361,7 @@ Only a live tenant can settle these. Record what you find.
 1. Make a branch from `main`. Keep changes small; add a test that models what Graph really answered, with made-up IDs
    and text.
 2. Run the tests of step 2.
-3. Push and open a pull request. GitHub runs the tests and builds Cortex's image.
+3. Push and open a pull request. GitHub runs the tests and builds Cortex's text-only image, not `Dockerfile.worker`.
 4. **Merging to `main` deploys to the server.** Merge only when green, and never while the notetaker is in a meeting.
    How a deploy behaves and how to roll back: [README](../README.md#deploy-from-github) and
    [OPERATIONS](OPERATIONS.md#roll-back).

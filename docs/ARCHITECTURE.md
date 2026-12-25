@@ -17,6 +17,8 @@
 `cortex,graph`. All are in `deploy/compose.yaml`. `cortex/compose.yaml` is a separate setup for running Cortex on its
 own, with a speech worker and optional Graph polling; the server does not use it.
 
+Which function calls which is in the [code map](DEVELOPER_GUIDE.md#code-map).
+
 ## Data flow
 
 1. A bot is sent, with recording off, in one of three ways:
@@ -152,7 +154,7 @@ the analysis is withheld from anyone who cannot open one of them.
 | Who is in a meeting's chat cannot be read, with people or departments listed | It does not join. After 3 tries it gives up on that meeting. |
 | A meeting starts when the limit is reached | One started by people is tried again for 10 minutes, then missed. A pasted link is refused. |
 | A calendar setting cannot be changed | It is logged and tried again in 30 seconds. A meeting not yet allowed is not joined. |
-| Vexa cannot be asked which meetings are on | The page says so. Pause and Resume still work. Untagged audio follows every known pause. |
+| Vexa cannot be asked which meetings are on | The page says so. Pause and Resume still work. Untagged audio follows the pauses of the meetings last seen running, or every known pause just after a restart. |
 | The Bangla rewrite fails | Tried 3 times; the live transcript stays. The audio is then deleted, with saving on only once a recording is made. |
 | The disk is full | Audio is not kept. The live transcript goes on. |
 | The notetaker's record of what was sent is unreadable | Sending starts again from that moment; earlier unsent meetings stay unsent. |

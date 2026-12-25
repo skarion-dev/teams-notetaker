@@ -1,4 +1,4 @@
-"""Synthetic example, no real candidate data. Run from repo root: python -m scripts.demo"""
+"""Synthetic example, no real candidate data. Run from the cortex/ folder: python -m scripts.demo"""
 
 from pathlib import Path
 

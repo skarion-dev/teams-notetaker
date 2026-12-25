@@ -18,7 +18,7 @@ x-cortex: &cortex
   mem_limit: 256m
   cpus: 1
   volumes: [cortex-data:/data]
-  environment:
+  environment: &cortex-env
     CORTEX_ADMIN_TOKEN: ${CORTEX_ADMIN_TOKEN:-}
     CORTEX_INGEST_TOKEN: ${CORTEX_INGEST_TOKEN:-}
     CORTEX_DATA: /data
@@ -30,6 +30,13 @@ services:
     <<: *cortex
     build: ../cortex  # the plain Dockerfile: text only, no speech or ML packages
     ports: ["127.0.0.1:18600:8000"]  # only to the server itself
+    environment:
+      <<: *cortex-env
+      # Sign-in with Microsoft, for this service only: off unless all four have a value.
+      CORTEX_SIGNIN_TENANT_ID: ${CORTEX_SIGNIN_TENANT_ID:-}
+      CORTEX_SIGNIN_CLIENT_ID: ${CORTEX_SIGNIN_CLIENT_ID:-}
+      CORTEX_SIGNIN_CLIENT_SECRET: ${CORTEX_SIGNIN_CLIENT_SECRET:-}
+      CORTEX_PUBLIC_URL: ${CORTEX_PUBLIC_URL:-}
 
   cortex-worker:
     <<: *cortex

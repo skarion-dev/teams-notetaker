@@ -7,7 +7,7 @@ Two parts share this repository.
   meetings of a calendar and the meetings people in your organisation start. It can also save each call's audio and
   transcript to SharePoint, filed by candidate.
 - **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
-  It has one shared administrator sign-in.
+  People can sign in with Microsoft, with roles and access per candidate, once that is set up.
 
 ```mermaid
 flowchart LR
@@ -222,7 +222,9 @@ where `SERVER` is however you normally log in to the server, and then open http:
 ssh -L 18600:127.0.0.1:18600 SERVER
 ```
 
-Sign in with the administrator token (`CORTEX_ADMIN_TOKEN`), which setup generates the first time Cortex is on.
+Use the administrator token (`CORTEX_ADMIN_TOKEN`), which setup generates the first time Cortex is on. For each person
+to sign in as themselves, see [Turn on sign-in](docs/OPERATIONS.md#turn-on-sign-in); through a tunnel the address is
+then http://localhost:18600.
 
 **What Cortex on the server cannot do.** It takes text only: there is no speech recognition, so uploaded audio fails
 with a message saying so. Translation and commitment extraction need a language model, and none is installed.
@@ -279,9 +281,10 @@ with `base.en`, both with names and silence skipping.
   `deploy/setup.sh` switches that off, so run it again after any reinstall or upgrade.
 - Every container is memory-capped.
 - The live speech model understands English only. Bangla is written only after the meeting.
-- Everyone who uses the page shares one sign-in.
-- Cortex has one shared administrator token: whoever has it can read and delete everything. No real candidate data
-  goes into Cortex on a shared address until each person signs in as themselves.
+- Everyone who uses the notetaker page shares one sign-in.
+- Cortex has a shared administrator token: whoever has it can read and delete everything. Per-person sign-in is built
+  but not tried against a real tenant, and there is no HTTPS address for it. No real candidate data goes into Cortex on
+  a shared address until the [gates](cortex/docs/SECURITY.md) are met.
 - Deleting something in Cortex does not delete the notetaker's own copy of the transcript, and the other way round.
 
 ## Test

@@ -1,7 +1,9 @@
 """Security headers and request size limits for every request."""
 
 from fastapi import HTTPException
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import store
@@ -38,7 +40,7 @@ class Guard:
                 out["X-Content-Type-Options"] = "nosniff"
                 out["Referrer-Policy"] = "no-referrer"
                 out["X-Frame-Options"] = "DENY"
-                if path == "/" or path.startswith("/api/"):
+                if path == "/" or path.startswith(("/api/", "/auth/")):
                     out["Cache-Control"] = "no-store"
             await send(message)
 
@@ -53,9 +55,12 @@ class Guard:
         if upload:
             # Form bodies are spooled to disk before the route runs, so check the caller first.
             try:
-                self.authorize_upload(headers.get("authorization", ""))
+                await run_in_threadpool(self.authorize_upload, Request(scope))
             except HTTPException as e:
                 return await refuse(e.status_code, e.detail)
+            except Exception:
+                await refuse(500, "Internal server error")
+                raise
         received = 0
 
         async def limited_receive():

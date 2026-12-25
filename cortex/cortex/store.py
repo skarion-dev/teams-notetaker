@@ -14,6 +14,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from . import access
+
 load_dotenv()
 
 MEDIA_TYPES = (".wav", ".mp3", ".m4a", ".mp4", ".flac", ".ogg", ".webm")
@@ -97,6 +99,43 @@ def use_wal():
             time.sleep(0.05)
 
 
+# Columns added after the first release.
+ADDED_COLUMNS = {
+    "jobs": (("lease_owner", "TEXT"), ("lease_expires", "REAL")),
+    "communications": (("restricted", "INTEGER NOT NULL DEFAULT 0"),),
+    "candidates": (("department", "TEXT"),),
+    "commitments": (("sources", "TEXT"),),
+}
+
+
+def add_columns(c):
+    for table, columns in ADDED_COLUMNS.items():
+        have = {x["name"] for x in c.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns:
+            if name not in have:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+
+
+def add_analysis_sources(c):
+    """Create the table of what each analysis drew on.
+
+    Analyses made before it existed drew on records that were not noted, so they get a source nobody can open:
+    only an administrator sees them until they are made again.
+    """
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='analysis_sources'").fetchone():
+        return
+    c.execute(
+        "CREATE TABLE analysis_sources(communication_id TEXT NOT NULL,source_id TEXT NOT NULL,"
+        "PRIMARY KEY(communication_id,source_id))"
+    )
+    c.execute(
+        """INSERT INTO analysis_sources(communication_id,source_id) SELECT id,'' FROM communications
+        WHERE coalesce(json_extract(analysis,'$.mode'),'extractive')!='extractive'
+        OR id IN (SELECT communication_id FROM commitments)"""
+    )
+    c.execute("""UPDATE commitments SET sources='[""]'""")
+
+
 def init():
     use_wal()
     with db() as c:
@@ -113,16 +152,17 @@ def init():
         CREATE TABLE IF NOT EXISTS artifacts(communication_id TEXT PRIMARY KEY REFERENCES communications(id),provider_parent TEXT,provider_artifact TEXT,organizer TEXT);
         CREATE TABLE IF NOT EXISTS tombstones(source TEXT NOT NULL,external_id TEXT NOT NULL,deleted TEXT NOT NULL,PRIMARY KEY(source,external_id));
         CREATE TABLE IF NOT EXISTS pending_cleanup(communication_id TEXT PRIMARY KEY,due REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT,username TEXT,role TEXT NOT NULL DEFAULT 'none',created TEXT,last_login TEXT);
+        CREATE TABLE IF NOT EXISTS grants(user_id TEXT NOT NULL REFERENCES users(id),kind TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(user_id,kind,value));
+        CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),expires REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS comm_date ON communications(occurred);
         CREATE INDEX IF NOT EXISTS links_candidate ON links(candidate_id);
         """)
     with db() as c:
-        # Columns added after the first release. The lock stops two services adding them at once.
+        # The lock stops two services making these changes at once.
         c.execute("BEGIN IMMEDIATE")
-        have = {x["name"] for x in c.execute("PRAGMA table_info(jobs)")}
-        for name, kind in (("lease_owner", "TEXT"), ("lease_expires", "REAL")):
-            if name not in have:
-                c.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+        add_columns(c)
+        add_analysis_sources(c)
     sweep()
     # Partial uploads left by a killed process. Recent ones may still be arriving.
     for part in (root() / "incoming").glob("*.part"):
@@ -194,20 +234,43 @@ def unpack(row):
     return d
 
 
-def get(cid):
+def sees(c, who, cid):
+    """Whether the record exists and the person may open it."""
+    seen, args = access.visible(who)
+    return bool(c.execute(f"SELECT 1 FROM communications m WHERE m.id=? AND {seen}", (cid, *args)).fetchone())
+
+
+WITHHELD = "Analysis withheld: it draws on a record you cannot open. Ask for it to be analysed again."
+
+
+def get(cid, *, who=access.SYSTEM):
+    """The record as this person may see it, or None if there is none for them."""
     with db() as c:
-        r = unpack(c.execute("SELECT * FROM communications WHERE id=?", (cid,)).fetchone())
+        c.execute("BEGIN")  # one snapshot, so that the checks and the rows belong together
+        seen, args = access.visible(who)
+        r = unpack(c.execute(f"SELECT m.* FROM communications m WHERE m.id=? AND {seen}", (cid, *args)).fetchone())
         if r:
+            listed, args = access.candidate_visible(who)
             r["links"] = [
                 dict(x)
                 for x in c.execute(
-                    "SELECT links.*,candidates.name FROM links JOIN candidates ON candidates.id=candidate_id WHERE communication_id=?",
-                    (cid,),
+                    "SELECT l.*,c.name FROM links l JOIN candidates c ON c.id=l.candidate_id "
+                    f"WHERE l.communication_id=? AND {listed}",
+                    (cid, *args),
                 )
             ]
+            own, args = access.commitment_visible(who)
             r["commitments"] = [
-                dict(x) for x in c.execute("SELECT * FROM commitments WHERE communication_id=?", (cid,))
+                dict(x)
+                for x in c.execute(f"SELECT k.* FROM commitments k WHERE k.communication_id=? AND {own}", (cid, *args))
             ]
+            for k in r["commitments"]:
+                del k["sources"]
+            drawn, args = access.analysis_visible(who)
+            if not c.execute(f"SELECT 1 FROM communications m WHERE m.id=? AND {drawn}", (cid, *args)).fetchone():
+                r["analysis"] = {"warnings": [WITHHELD]}
+                r["classification"] = None
+                r["commitments"] = []
             r["corrections"] = [
                 dict(x) for x in c.execute("SELECT * FROM corrections WHERE communication_id=? ORDER BY id", (cid,))
             ]
@@ -283,7 +346,7 @@ def store_new(source, external_id, title, kind, consent, participants, when, ori
     cid = str(uuid.uuid4())
     # Noted before any file is written: if the process dies part way, sweep() removes the folder.
     with db() as c:
-        c.execute("INSERT INTO pending_cleanup VALUES(?,?)", (cid, time.time() + 3600))
+        c.execute("INSERT INTO pending_cleanup(communication_id,due) VALUES(?,?)", (cid, time.time() + 3600))
     folder = root() / "communications" / cid
     try:
         folder.mkdir(parents=True)
@@ -327,7 +390,7 @@ def store_new(source, external_id, title, kind, consent, participants, when, ori
         raise
 
 
-def delete(cid):
+def delete(cid, *, actor="system"):
     """Remove a communication and what was derived from it, and stop sync from importing it again."""
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -336,37 +399,50 @@ def delete(cid):
             raise LookupError("Communication not found")
         if c.execute("SELECT 1 FROM jobs WHERE communication_id=? AND state='running'", (cid,)).fetchone():
             raise Busy("Wait until processing has stopped")
-        c.execute("INSERT OR IGNORE INTO tombstones VALUES(?,?,?)", (row["source"], row["external_id"], now()))
+        c.execute(
+            "INSERT OR IGNORE INTO tombstones(source,external_id,deleted) VALUES(?,?,?)",
+            (row["source"], row["external_id"], now()),
+        )
         c.execute(
             "UPDATE calls SET disposition='unreconciled',communication_id=NULL,note=NULL WHERE communication_id=?",
             (cid,),
         )
-        for table in ("commitments", "corrections", "artifacts", "links", "jobs"):
+        for table in ("commitments", "corrections", "artifacts", "links", "jobs", "analysis_sources"):
             c.execute(f"DELETE FROM {table} WHERE communication_id=?", (cid,))
+        c.execute("DELETE FROM grants WHERE kind='communication' AND value=?", (cid,))
         c.execute("DELETE FROM communications WHERE id=?", (cid,))
         # Committed with the rows: if we die before the files are gone, the next start removes them.
-        c.execute("INSERT OR REPLACE INTO pending_cleanup VALUES(?,0)", (cid,))
-        audit(c, "admin", "delete", cid)
+        c.execute("INSERT OR REPLACE INTO pending_cleanup(communication_id,due) VALUES(?,0)", (cid,))
+        audit(c, actor, "delete", cid)
     sweep()
     with db() as c:
         c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
-def candidates():
+def candidates(*, who=access.SYSTEM):
+    listed, args = access.candidate_visible(who)
     with db() as c:
-        return [unpack(x) for x in c.execute("SELECT * FROM candidates ORDER BY name")]
+        return [unpack(x) for x in c.execute(f"SELECT c.* FROM candidates c WHERE {listed} ORDER BY c.name", args)]
 
 
-def put_candidate(item):
+def put_candidate(item, *, actor="system"):
+    """Add or update. A missing department keeps the stored one; an empty one clears it."""
     cid = item["id"]
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", cid):
         raise ValueError("Unsafe candidate ID")
+    department = item.get("department")
+    if department is not None:
+        department = department.strip()
+        if len(department) > 100:
+            raise ValueError("Department name too long")
     with db() as c:
         c.execute(
-            "INSERT INTO candidates VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,email=excluded.email,aliases=excluded.aliases,owner=excluded.owner",
-            (cid, item["name"], item.get("email"), dump(item.get("aliases", [])), item.get("owner")),
+            """INSERT INTO candidates(id,name,email,aliases,owner,department) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET name=excluded.name,email=excluded.email,aliases=excluded.aliases,
+            owner=excluded.owner,department=coalesce(excluded.department,candidates.department)""",
+            (cid, item["name"], item.get("email"), dump(item.get("aliases", [])), item.get("owner"), department),
         )
-        audit(c, "admin", "candidate_upsert", cid)
+        audit(c, actor, "candidate_upsert", cid)
 
 
 def export(cid):
@@ -421,38 +497,185 @@ def write_export(cid, r):
             )
 
 
-def search(q="", candidate_id="", status="", limit=100):
-    sql = "SELECT m.id,m.title,m.source,m.kind,m.occurred,m.status,m.classification,m.error FROM communications m WHERE 1=1"
-    args = []
+def linked_to(who, candidate_id):
+    """Records confirmed for a candidate. To filter by one, a person must be able to see that candidate."""
+    listed, args = access.candidate_visible(who)
+    sql = (
+        " AND EXISTS(SELECT 1 FROM links l JOIN candidates c ON c.id=l.candidate_id "
+        f"WHERE l.communication_id=m.id AND l.candidate_id=? AND l.reviewed=1 AND {listed})"
+    )
+    return sql, [candidate_id, *args]
+
+
+def search(q="", candidate_id="", status="", limit=100, *, who=access.SYSTEM):
+    drawn, drawn_args = access.analysis_visible(who)
+    seen, seen_args = access.visible(who)
+    sql = (
+        "SELECT m.id,m.title,m.source,m.kind,m.occurred,m.status,"
+        f"CASE WHEN {drawn} THEN m.classification END AS classification,m.error "
+        f"FROM communications m WHERE {seen}"
+    )
+    args = drawn_args + seen_args
     if candidate_id:
-        sql += " AND EXISTS(SELECT 1 FROM links l WHERE l.communication_id=m.id AND l.candidate_id=? AND l.reviewed=1)"
-        args.append(candidate_id)
+        linked, linked_args = linked_to(who, candidate_id)
+        sql += linked
+        args += linked_args
     if status:
         sql += " AND m.status=?"
         args.append(status)
     if q:
-        sql += " AND (instr(lower(m.title||' '||coalesce(m.original,'')||' '||coalesce(m.segments,'')||' '||coalesce(m.analysis,'')),lower(?))>0"
         sql += (
+            " AND (instr(lower(m.title||' '||coalesce(m.original,'')||' '||coalesce(m.segments,'')||' '||"
+            f"coalesce(CASE WHEN {drawn} THEN m.analysis END,'')),lower(?))>0"
             " OR EXISTS(SELECT 1 FROM corrections x WHERE x.communication_id=m.id AND instr(lower(x.text),lower(?))>0))"
         )
-        args += [q, q]
+        args += [*drawn_args, q, q]
     with db() as c:
         return [dict(x) for x in c.execute(sql + " ORDER BY m.occurred DESC LIMIT ?", (*args, limit))]
 
 
-def review_link(cid, candidate_id, accept):
+def review_link(cid, candidate_id, accept, *, who=access.SYSTEM, actor="system"):
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
-        if not c.execute("SELECT 1 FROM communications WHERE id=?", (cid,)).fetchone():
-            raise ValueError("Unknown communication")
+        if not sees(c, who, cid):
+            raise LookupError("Communication not found")
         if not c.execute("SELECT 1 FROM candidates WHERE id=?", (candidate_id,)).fetchone():
             raise ValueError("Unknown candidate")
         c.execute(
             """INSERT INTO links(communication_id,candidate_id,confidence,reason,reviewed) VALUES(?,?,?,?,?) ON CONFLICT(communication_id,candidate_id) DO UPDATE SET reviewed=excluded.reviewed""",
             (cid, candidate_id, 1.0, "manual review", 1 if accept else -1),
         )
-        audit(c, "admin", "candidate_link_review", cid, f"{candidate_id}:{accept}")
+        audit(c, actor, "candidate_link_review", cid, f"{candidate_id}:{accept}")
     export(cid)
+
+
+def review_queue(*, who=access.SYSTEM):
+    seen, args = access.visible(who)
+    listed, listed_args = access.candidate_visible(who)
+    with db() as c:
+        return [
+            dict(x)
+            for x in c.execute(
+                "SELECT l.*,m.title,c.name FROM links l JOIN communications m ON m.id=l.communication_id "
+                f"JOIN candidates c ON c.id=l.candidate_id WHERE l.reviewed=0 AND {seen} AND {listed} "
+                "ORDER BY l.confidence DESC LIMIT 500",
+                (*args, *listed_args),
+            )
+        ]
+
+
+def retry(cid, *, who=access.SYSTEM, actor="system"):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not sees(c, who, cid):
+            raise LookupError("Communication not found")
+        result = c.execute(
+            "UPDATE jobs SET state='queued',attempts=0,error=NULL,updated=? WHERE communication_id=? AND state IN ('failed','done')",
+            (now(), cid),
+        )
+        if not result.rowcount:
+            raise Busy("Job already queued or running")
+        c.execute("UPDATE communications SET status='queued',error=NULL,updated=? WHERE id=?", (now(), cid))
+        audit(c, actor, "retry", cid)
+
+
+def commitment_conditions(who):
+    """What a commitment k of record m must satisfy for this person."""
+    parts = (access.visible(who), access.analysis_visible(who), access.commitment_visible(who))
+    return " AND ".join(sql for sql, _ in parts), [a for _, args in parts for a in args]
+
+
+def commitments(*, who=access.SYSTEM):
+    where, args = commitment_conditions(who)
+    with db() as c:
+        rows = [
+            dict(x)
+            for x in c.execute(
+                "SELECT k.*,m.title FROM commitments k JOIN communications m ON m.id=k.communication_id "
+                f"WHERE {where} ORDER BY m.occurred DESC LIMIT 500",
+                args,
+            )
+        ]
+    for k in rows:
+        del k["sources"]
+    return rows
+
+
+def set_commitment(kid, state, *, who=access.SYSTEM, actor="system"):
+    where, args = commitment_conditions(who)
+    with db() as c:
+        changed = c.execute(
+            "UPDATE commitments AS k SET state=? WHERE k.id=? AND EXISTS("
+            f"SELECT 1 FROM communications m WHERE m.id=k.communication_id AND {where})",
+            (state, kid, *args),
+        ).rowcount
+        if not changed:
+            raise LookupError("Not found")
+        audit(c, actor, "commitment_state", kid, state)
+
+
+def restrict(cid, restricted, *, actor="system"):
+    with db() as c:
+        if not c.execute(
+            "UPDATE communications SET restricted=?,updated=? WHERE id=?", (int(restricted), now(), cid)
+        ).rowcount:
+            raise LookupError("Communication not found")
+        audit(c, actor, "restrict", cid, "true" if restricted else "false")
+
+
+def users():
+    with db() as c:
+        c.execute("BEGIN")
+        rows = [
+            dict(x, grants=[])
+            for x in c.execute("SELECT id,name,username,role,last_login FROM users ORDER BY name,username,id")
+        ]
+        people = {x["id"]: x for x in rows}
+        for g in c.execute("SELECT user_id,kind,value FROM grants ORDER BY kind,value"):
+            if g["user_id"] in people:
+                people[g["user_id"]]["grants"].append({"kind": g["kind"], "value": g["value"]})
+    return rows
+
+
+def known_user(c, user_id):
+    if not c.execute("SELECT 1 FROM users WHERE id=?", (user_id,)).fetchone():
+        raise LookupError("User not found")
+
+
+def set_role(user_id, role, *, actor="system"):
+    if role not in access.ROLES:
+        raise ValueError("Unknown role")
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        known_user(c, user_id)
+        c.execute("UPDATE users SET role=? WHERE id=?", (role, user_id))
+        audit(c, actor, "role_change", user_id, role)
+
+
+def add_grant(user_id, kind, value, *, actor="system"):
+    value = value.strip()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        known_user(c, user_id)
+        if kind == "candidate":
+            exists = c.execute("SELECT 1 FROM candidates WHERE id=?", (value,)).fetchone()
+        elif kind == "communication":
+            exists = c.execute("SELECT 1 FROM communications WHERE id=?", (value,)).fetchone()
+        else:
+            exists = kind == "department" and value
+        if not exists:
+            raise ValueError("Unknown grant kind or value")
+        if c.execute("INSERT OR IGNORE INTO grants(user_id,kind,value) VALUES(?,?,?)", (user_id, kind, value)).rowcount:
+            audit(c, actor, "grant_add", user_id, f"{kind}:{value}")
+
+
+def remove_grant(user_id, kind, value, *, actor="system"):
+    value = value.strip()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        known_user(c, user_id)
+        if c.execute("DELETE FROM grants WHERE user_id=? AND kind=? AND value=?", (user_id, kind, value)).rowcount:
+            audit(c, actor, "grant_remove", user_id, f"{kind}:{value}")
 
 
 def coverage():
@@ -478,7 +701,7 @@ def coverage():
     }
 
 
-def disposition(call_id, state, cid, note):
+def disposition(call_id, state, cid, note, *, actor="system"):
     allowed = {
         "unreconciled",
         "missing",
@@ -499,10 +722,10 @@ def disposition(call_id, state, cid, note):
             "UPDATE calls SET disposition=?,communication_id=?,note=? WHERE id=?", (state, cid, note, call_id)
         ).rowcount:
             raise ValueError("Unknown call")
-        audit(c, "admin", "coverage_review", call_id, state)
+        audit(c, actor, "coverage_review", call_id, state)
 
 
-def retrieve(question, candidate_id=None):
+def retrieve(question, candidate_id=None, *, who=access.SYSTEM):
     # Transparent lexical baseline; multilingual embeddings are a later plug-in.
     terms = wordset(question) - {
         "the",
@@ -523,15 +746,19 @@ def retrieve(question, candidate_id=None):
         "which",
     }
     hits = []
+    drawn, drawn_args = access.analysis_visible(who)
+    seen, seen_args = access.visible(who)
     with db() as c:
-        sql = "SELECT m.id,m.title,m.occurred,m.segments,m.analysis FROM communications m WHERE m.status='ready'"
-        args = []
+        sql = (
+            f"SELECT m.id,m.title,m.occurred,m.segments,CASE WHEN {drawn} THEN m.analysis END AS analysis "
+            f"FROM communications m WHERE m.status='ready' AND {seen}"
+        )
+        args = drawn_args + seen_args
         if candidate_id:
-            sql += (
-                " AND EXISTS(SELECT 1 FROM links l WHERE l.communication_id=m.id AND l.candidate_id=? AND l.reviewed=1)"
-            )
-            args.append(candidate_id)
-        for row in c.execute(sql + " ORDER BY occurred DESC LIMIT 1000", args):
+            linked, linked_args = linked_to(who, candidate_id)
+            sql += linked
+            args += linked_args
+        for row in c.execute(sql + " ORDER BY m.occurred DESC LIMIT 1000", args):
             r = unpack(row)
             translations = {x["segment_id"]: x["text"] for x in (r["analysis"] or {}).get("translations", [])}
             for s in effective(
@@ -578,12 +805,14 @@ def effective(segments, corrections):
     return [dict(s, text=latest.get(s["id"], s["text"]), corrected=s["id"] in latest) for s in segments]
 
 
-def correct(cid, segment_id, text):
-    r = get(cid)
+def correct(cid, segment_id, text, *, who=access.SYSTEM, actor="system"):
+    r = get(cid, who=who)
     if not r or segment_id not in {s["id"] for s in r["segments"] or []}:
         raise ValueError("Unknown transcript segment")
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
+        if not sees(c, who, cid):
+            raise LookupError("Communication not found")
         job = c.execute("SELECT state FROM jobs WHERE communication_id=?", (cid,)).fetchone()
         if not job or job["state"] not in ("done", "failed"):
             raise ValueError("Wait until processing has stopped")
@@ -597,4 +826,4 @@ def correct(cid, segment_id, text):
         c.execute(
             "UPDATE communications SET status='queued',analysis=NULL,error=NULL,updated=? WHERE id=?", (now(), cid)
         )
-        audit(c, "admin", "transcript_correction", cid, segment_id)
+        audit(c, actor, "transcript_correction", cid, segment_id)

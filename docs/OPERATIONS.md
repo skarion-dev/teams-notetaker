@@ -115,7 +115,7 @@ Then check:
 
 - `docker compose ps` shows `cortex-api` and `cortex-worker` running.
 - `curl -s http://127.0.0.1:18600/health` prints `{"status":"ok","version":"2.0.0"}`.
-- Through an ssh tunnel (see the README), the page at http://127.0.0.1:18600 accepts the administrator token.
+- Through an ssh tunnel (see the README), the page at http://localhost:18600 accepts the administrator token.
 - Hold a test meeting that starts after the switch-on. A few minutes after the bot leaves, the notetaker page shows
   "Sent to Cortex", `docker compose logs notetaker` has `cortex: meeting <number> sent`, and the record in Cortex
   becomes `ready` with speakers and times.
@@ -126,7 +126,71 @@ To replace a Cortex token, delete its line from `.env` and run `sh setup.sh` whe
 
 Optional settings on the server are `CORTEX_LLM_URL` and `CORTEX_LLM_MODEL`. The default address points inside the
 container, so a model needs an address the containers can reach. No other Cortex setting is passed through by
-`deploy/compose.yaml`, apart from the `GRAPH_*` settings below.
+`deploy/compose.yaml`, apart from the sign-in and `GRAPH_*` settings below.
+
+## Turn on sign-in
+
+Not yet done against a real Entra tenant or on the server. Cortex must be on, with this code deployed.
+
+Cortex listens only on the server itself. Until it has an HTTPS address (a domain, a certificate and a reverse proxy),
+**which does not exist yet**, only someone with an ssh tunnel to the server can use it, at http://localhost:18600. Staff
+need that address first.
+
+1. Register the app in Entra: [developer guide](DEVELOPER_GUIDE.md#sign-in-with-microsoft-register-the-app).
+2. Add to `.env` on the server. For a tunnel test:
+
+   ```
+   CORTEX_SIGNIN_TENANT_ID=...
+   CORTEX_SIGNIN_CLIENT_ID=...
+   CORTEX_SIGNIN_CLIENT_SECRET=...
+   CORTEX_PUBLIC_URL=http://localhost:18600
+   ```
+
+   `CORTEX_PUBLIC_URL` is the address people type, without a path: `https://...`, or `http://localhost:PORT`.
+3. Run `docker compose up -d cortex-api`.
+4. `curl -s http://127.0.0.1:18600/auth/status` prints `{"enabled":true,"misconfigured":false}`. With `misconfigured`
+   true, a value is missing or malformed.
+5. Open the tunnel and then http://localhost:18600, not `127.0.0.1`: sign-in returns to `localhost`.
+
+### First administrator
+
+1. Press **Sign in with Microsoft**. You are told that an administrator needs to give you access. Press **Sign out**.
+2. Open **Use the administrator token** and enter `CORTEX_ADMIN_TOKEN` from `.env`.
+3. Under **People**, set your own role to admin. Sign out, then sign in with Microsoft.
+
+Appoint a second administrator too. You cannot change your own role while signed in as yourself.
+
+### Give access
+
+Each person signs in once, then appears under **People**. Set the role (the [Cortex
+README](../cortex/README.md#sign-in-and-access) says what each can do) and, for a member, grants: a candidate, a
+department or a single record. Department grants need the department set on the candidates. A member sees a record only
+when all its confirmed candidates are granted to them, so links have to be confirmed under **Identity review**. Changes
+apply to the person's next request.
+
+**Restricted:** for HR, legal and similar, open the record and press **Restrict**. It then opens only for
+administrators and for people granted that one record. Summaries of other records that used it are withheld from those
+who cannot open it, until those are analysed again.
+
+### Remove someone
+
+1. Under **People**, set their role to **none** and remove their grants (or they return with a role later).
+2. Disable or remove the account in Entra.
+
+Both matter. A session lasts 8 hours, and disabling the account in Entra alone does not end a running one; role none
+stops it at once.
+
+After a restore from backup, roles and grants are those of the backup. Check **People**.
+
+To switch sign-in off, remove the four lines and run `docker compose up -d cortex-api`. Session cookies are then not
+accepted, and only the tokens work.
+
+### The administrator token
+
+It stays, for appointing the first administrator and for when sign-in is broken (an expired secret, an Entra outage).
+It is shared, can do everything, and the audit log shows it as `admin-token`, not as a person. Keep it to as few people
+as possible and use your own sign-in otherwise. Rotate it after emergency use and when someone who knew it leaves:
+delete its line from `.env` and run `sh setup.sh` when no meeting is on.
 
 ## Turn on Graph
 
@@ -282,9 +346,9 @@ Afterwards:
 
 ## Delete something
 
-Open the record in Cortex, press **Delete**, then **Confirm delete**. This removes the record, its files, candidate
-links, corrections and commitments, and notes that this item must not be imported again. Coverage entries linked to it
-become unreconciled.
+As an administrator, open the record in Cortex, press **Delete**, then **Confirm delete**. This removes the record, its
+files, candidate links, corrections and commitments, and notes that this item must not be imported again. Coverage
+entries linked to it become unreconciled.
 
 Limits:
 

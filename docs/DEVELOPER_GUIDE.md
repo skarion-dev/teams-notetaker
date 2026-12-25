@@ -95,8 +95,9 @@ Settle these before creating anything in a tenant.
 - Use a test tenant if you can get one. In the company tenant, approve **test users only**, made or chosen for this.
 - Everyone in a test meeting is told beforehand that it is recorded or transcribed and stored, and agrees. No hidden
   recording.
-- No real candidate, employee, HR, legal or medical content, anywhere, until each person signs in to Cortex as
-  themselves. Today one shared token reads and deletes everything.
+- No real candidate, employee, HR, legal or medical content, anywhere, until the gates in
+  [SECURITY](../cortex/docs/SECURITY.md) are met. [Sign-in per person](#sign-in-with-microsoft-register-the-app) is
+  built but not tried against a tenant.
 - Test meetings contain made-up content only.
 - This repository is public. No IDs of the tenant, app or users, no addresses, names, secrets or transcripts in code,
   commits, pull requests or screenshots. Secrets go in `cortex/.env` on your computer or `deploy/.env` on the server,
@@ -331,3 +332,35 @@ Only a live tenant can settle these. Record what you find.
 4. **Merging to `main` deploys to the server.** Merge only when green, and never while the notetaker is in a meeting.
    How a deploy behaves and how to roll back: [README](../README.md#deploy-from-github) and
    [OPERATIONS](OPERATIONS.md#roll-back).
+
+## Sign-in with Microsoft: register the app
+
+This is for people signing in to Cortex, and is separate from Graph: use **its own app registration**, not the one of
+step 5. It has been tested with a stand-in only; where the portal differs, the portal is right.
+
+In the [Entra admin center](https://entra.microsoft.com):
+
+1. **App registrations**, **New registration**. A name such as `Cortex sign-in`, **Accounts in this organizational
+   directory only** (single tenant).
+2. **Redirect URI**: platform **Web**, and one of
+   - `http://localhost:18600/auth/callback` for a test through an ssh tunnel (port 8000 for Cortex run locally),
+   - `https://ADDRESS/auth/callback` once there is an HTTPS address.
+
+   Microsoft allows `http` only for `localhost`, and the portal does not accept `http://127.0.0.1`. So open the page as
+   `http://localhost:18600`.
+3. Copy **Directory (tenant) ID** and **Application (client) ID**.
+4. **Certificates & secrets**, **New client secret**. Copy the **Value** (not the Secret ID), and note when it expires:
+   sign-in stops then.
+5. Add **no Graph permissions**. Cortex asks only for `openid profile`; the `profile` scope is needed for `oid`, which
+   is how a person is identified.
+6. Optional: under **Enterprise applications**, the app, **Properties**, set **Assignment required** to **Yes**, and add
+   the people under **Users and groups**. An administrator then has to grant consent for the app, since people cannot.
+
+Whether multi-factor authentication is asked for is set in the tenant; Cortex does not check it.
+
+Put the values in `cortex/.env` (local) or `deploy/.env` (server) as `CORTEX_SIGNIN_TENANT_ID`,
+`CORTEX_SIGNIN_CLIENT_ID`, `CORTEX_SIGNIN_CLIENT_SECRET` and `CORTEX_PUBLIC_URL`. Never commit them. On the server,
+follow [Turn on sign-in](OPERATIONS.md#turn-on-sign-in).
+
+Check with test accounts: a new person sees nothing; a member sees only what is granted; setting the role to none takes
+effect at once; a second tenant's account is refused.

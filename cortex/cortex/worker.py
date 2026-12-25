@@ -5,7 +5,7 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from . import intelligence, speech, store
+from . import access, intelligence, speech, store
 
 # A running job belongs to one worker for as long as that worker keeps renewing the lease.
 LEASE_SECONDS = 120
@@ -113,6 +113,42 @@ def process_one():
     return True
 
 
+def related(cid):
+    """Summaries of earlier records to analyse this one with, and every record those summaries came from."""
+    history = []
+    allowed, args = access.history_source(cid)
+    with store.db() as c:
+        c.execute("BEGIN")  # links and restrictions as they are at one moment
+        verified = c.execute(
+            "SELECT candidate_id FROM links WHERE communication_id=? AND reviewed=1 ORDER BY candidate_id", (cid,)
+        ).fetchall()
+        for link in verified:
+            for row in c.execute(
+                "SELECT m.id,m.title,m.occurred,m.analysis FROM communications m JOIN links l ON l.communication_id=m.id "
+                f"WHERE l.candidate_id=? AND l.reviewed=1 AND m.id!=? AND m.status='ready' AND {allowed} "
+                "ORDER BY m.occurred DESC LIMIT 5",
+                (link["candidate_id"], cid, *args),
+            ):
+                if any(x["id"] == row["id"] for x in history):
+                    continue
+                history.append(
+                    {
+                        "id": row["id"],
+                        "title": row["title"],
+                        "occurred": row["occurred"],
+                        "summary": (store.unpack(row)["analysis"] or {}).get("summary", "")[:1000],
+                    }
+                )
+        history = history[:5]
+        sources = {x["id"] for x in history}
+        for source in list(sources):
+            sources.update(
+                x[0] for x in c.execute("SELECT source_id FROM analysis_sources WHERE communication_id=?", (source,))
+            )
+    sources.discard(cid)
+    return history, sorted(sources)
+
+
 def process(job_id, cid, owner):
     r = store.get(cid)
     people = store.candidates()
@@ -130,22 +166,7 @@ def process(job_id, cid, owner):
         c.execute("UPDATE communications SET segments=? WHERE id=?", (store.dump(seg), cid))
     effective = store.effective(seg, r["corrections"])
     linked = intelligence.matches(r, effective, people)
-    verified = {x["candidate_id"] for x in r["links"] if x["reviewed"] == 1}
-    history = []
-    with store.db() as c:
-        for candidate in sorted(verified):
-            for row in c.execute(
-                """SELECT m.id,m.title,m.occurred,m.analysis FROM communications m JOIN links l ON l.communication_id=m.id WHERE l.candidate_id=? AND l.reviewed=1 AND m.id!=? AND m.status='ready' ORDER BY occurred DESC LIMIT 5""",
-                (candidate, cid),
-            ):
-                history.append(
-                    {
-                        "id": row["id"],
-                        "title": row["title"],
-                        "occurred": row["occurred"],
-                        "summary": (store.unpack(row)["analysis"] or {}).get("summary", "")[:1000],
-                    }
-                )
+    history, sources = related(cid)
     analysis = intelligence.analyze(r, effective, history)
     with owned(job_id, owner) as c:
         if not c:
@@ -156,12 +177,20 @@ def process(job_id, cid, owner):
                 "INSERT OR IGNORE INTO links(communication_id,candidate_id,confidence,reason) VALUES(?,?,?,?)",
                 (cid, x["candidate_id"], x["confidence"], x["reason"]),
             )
+        # An analysis made without the model is a fixed note, which draws on nothing.
+        if analysis["mode"] == "extractive":
+            sources = []
+        c.execute("DELETE FROM analysis_sources WHERE communication_id=?", (cid,))
+        c.executemany(
+            "INSERT INTO analysis_sources(communication_id,source_id) VALUES(?,?)", [(cid, x) for x in sources]
+        )
         c.execute("DELETE FROM commitments WHERE communication_id=? AND state='proposed'", (cid,))
         for x in analysis["commitments"]:
             key = hashlib.sha256((cid + x["segment_id"] + x["description"]).encode()).hexdigest()[:32]
             c.execute(
-                "INSERT OR IGNORE INTO commitments(id,communication_id,owner,description,due,segment_id) VALUES(?,?,?,?,?,?)",
-                (key, cid, x.get("owner"), x["description"], x.get("due"), x["segment_id"]),
+                "INSERT OR IGNORE INTO commitments(id,communication_id,owner,description,due,segment_id,sources) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (key, cid, x.get("owner"), x["description"], x.get("due"), x["segment_id"], store.dump(sources)),
             )
         c.execute(
             "UPDATE communications SET segments=?,analysis=?,classification=?,status='ready',error=NULL,updated=? WHERE id=?",

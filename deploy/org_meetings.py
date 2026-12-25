@@ -87,7 +87,7 @@ def call_event(message):
 
 class OrgMeetings:
     def __init__(self, path, join, pace=PACE):
-        """join(link) answers "joined", "already" (it is in that meeting), "busy" or what went wrong."""
+        """join(link, title) answers "joined", "already" (it is in that meeting), "busy" or what went wrong."""
         self.path, self.join, self.pace, self.lock = path, join, pace, threading.Lock()
         self.tries = {}  # meeting -> failed attempts
         self._forget()
@@ -202,7 +202,7 @@ class OrgMeetings:
         call = call or f"{chat['id']} {int(at)}"
         if call in self.saved["done"] or self.tries.get(call, 0) >= TRIES:
             return True
-        result = self.join(meeting["joinWebUrl"])
+        result = self.join(meeting["joinWebUrl"], chat.get("topic") or None)
         self.last = {"time": iso(at), "title": chat.get("topic") or "Meeting", "result": result}
         if result in ("joined", "already"):
             print(f"org meetings: one started, {result}", flush=True)

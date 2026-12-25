@@ -2,7 +2,8 @@
 
 One repository, two parts:
 
-- **Notetaker** (`notetaker.py`, `deploy/`): a bot that joins a Teams meeting on request and saves its transcript. Live.
+- **Notetaker** (`notetaker.py`, `deploy/`): a bot that joins a Teams meeting, on request or by itself, and saves its
+  transcript. Live.
 - **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
   A single-administrator pilot. Not live.
 
@@ -50,12 +51,26 @@ Not verified:
 The next steps are the first deploy and its checks, in [OPERATIONS.md](OPERATIONS.md), and the Graph trial with test
 users, in the [developer guide](DEVELOPER_GUIDE.md).
 
+## Saving calls to SharePoint (built, not proven live)
+
+Each call's audio and transcript are saved to one SharePoint site and linked from a folder for each candidate. Filing
+by candidate uses a list kept on the notetaker page and works without Cortex.
+
+- Tested with automated tests against a stand-in for Microsoft Graph only, never a real tenant.
+- The audio library (`av`) in the bot server's image, used by `bangla`, is unverified there. A `.wav` is made if it
+  fails.
+- Not verified: a real call saved end to end, the site permission steps, the Teams alert link, and memory and time for
+  long recordings on the server.
+
+Next: turn it on and run the [test call](OPERATIONS.md#check-with-a-test-call).
+
 ## Capabilities
 
 | Capability | Now | Needed before production |
 |---|---|---|
-| Joining Teams meetings | Notetaker bot joins on request, as a guest | Recording and consent approval |
-| Automatic recording of every call | Not built | See [TEAMS.md](../cortex/docs/TEAMS.md) |
+| Joining Teams meetings | As a guest: on request, from a calendar, or when staff start one | Recording and consent approval |
+| Audio and transcript in SharePoint | Built, off by default; only calls the bot is in | Live test, retention policy |
+| Recording calls the bot is not in | Not built | See [TEAMS.md](../cortex/docs/TEAMS.md) |
 | Cortex web page and API | Built, one shared administrator token | Per-person sign-in, access rules, browser acceptance testing |
 | Audio transcription in Cortex | faster-whisper code path, not on the server | Real audio, model and capacity evaluation |
 | Bangla and Banglish meaning | Prompts and evidence checks for a local model | Bilingual evaluation on held-out recordings |

@@ -7,7 +7,8 @@
 | `vexa` | Vexa, with the fixes in `deploy/` | The meeting bot, its API and its transcripts |
 | `postgres` | Postgres | Vexa's database |
 | `whisper` | faster-whisper server, on the processor | Speech to text |
-| `notetaker` | `notetaker.py` | The notetaker page (port 18500), the pause relay (port 18501) and the sending to Cortex |
+| `notetaker` | `notetaker.py` | The page (port 18500), pause relay (port 18501), joining, sending to Cortex, saving to SharePoint |
+| `bangla` | `deploy/bilingual.py` | After a meeting: the Bangla rewrite, and the recording that is saved |
 | `cortex-api` | `cortex/`, text only | Cortex's API and web page (server port 18600) |
 | `cortex-worker` | same image | Processes queued communications |
 | `cortex-graph` | same image | Polls Microsoft Graph, when switched on |
@@ -18,7 +19,8 @@ own, with a speech worker and optional Graph polling; the server does not use it
 
 ## Data flow
 
-1. Someone pastes a Teams link on the notetaker page. The panel asks Vexa to send a bot, with recording off.
+1. Someone pastes a Teams link on the notetaker page, or a meeting is found in a connected calendar or in Teams
+   (`deploy/org_meetings.py`). Vexa sends a bot, with recording off.
 2. The bot sends audio to the relay. While paused, the relay answers with an empty result and Whisper gets nothing.
    After Resume it drops words that fall in a pause, because Vexa resends unconfirmed audio.
 3. Vexa stores the transcript. The page reads it from Vexa.
@@ -32,6 +34,28 @@ With Graph switched on, `cortex-graph` also asks Microsoft 365 every 15 minutes 
 behind and stores it the same way as step 5 takes it over. It connects out to `login.microsoftonline.com` and
 `graph.microsoft.com` only, and nothing connects to it.
 
+### After the meeting
+
+The relay keeps each speaker's audio in the `panel` volume, not what is said while paused. `bangla` works while no
+meeting is on (after 24 hours it no longer waits).
+
+1. It rewrites the transcript if someone spoke Bangla. It gives up after 3 failures.
+2. With saving on, it mixes all tracks on one timeline into one mono recording: AAC in `.m4a`, or `.wav` if that fails.
+3. It deletes the raw audio.
+
+`deploy/archive.py`, in the `notetaker` container, looks every 60 seconds. It saves a finished call once `bangla` is
+done with it and its text has not changed since the last look:
+
+1. Makes `Calls/<year>/<call>` in the site's default document library. The time in the name is in the time zone of the
+   browser that turned saving on.
+2. Uploads `transcript.txt`, then the recording in pieces. The recording is done when SharePoint reports the same size.
+3. Records the call in `calls.json`, and only then deletes the local recording.
+4. Matches the candidates against the title, speaker names and text, and puts a `.url` link in `Candidates/<name>/` for
+   each sure match. Unclear ones wait for a person on the page.
+
+A call with no text and no recording is given up on after 10 unchanged looks. It connects out to
+`login.microsoftonline.com`, `graph.microsoft.com`, the site's upload addresses and, if set, the alert link.
+
 ## What is stored where
 
 | Where | Contents |
@@ -40,6 +64,10 @@ behind and stores it the same way as step 5 takes it over. It connects out to `l
 | Volume `state` | Vexa's own state |
 | Volume `models` | Downloaded speech model |
 | Volume `panel` | `state.json` (pause state) and, once sending has been on, `cortex.json` (when it was switched on, and what became of each meeting) |
+| Volume `panel`, `audio/<meeting>/` | Raw audio, until `bangla` is done with it |
+| Volume `panel`, `transcripts/` | Rewritten transcripts of meetings with Bangla |
+| Volume `panel`, `archive/` | `settings.json` (app secret, site, alert link), `audio/` (recordings not uploaded yet), `calls.json`, `candidates.json` |
+| The chosen SharePoint site | `Calls/` (recordings and transcripts) and `Candidates/` (links) |
 | Volume `cortex-data` | `cortex.db`; `communications/<id>/` with the source text or media and exported files; `candidates/<id>/communications/` with pointers for confirmed links |
 | `deploy/.env` on the server | Passwords, tokens and settings |
 | Inside the `vexa` container | Bot logs, lost when it is rebuilt |
@@ -57,8 +85,14 @@ beside them.
 - Meeting text, mail and model output are untrusted. The web pages insert them as text, never as HTML, and Cortex sends
   headers that allow scripts only from itself.
 - The language model address is trusted: transcripts are sent to it. Keep it local.
-- The Microsoft credentials are given only to `cortex-graph`. Some of its permissions reach the whole tenant; the code
-  alone limits them to approved users.
+- The storage app has `Sites.Selected` and write access to one site, so its secret reaches that site only. The secret
+  and the alert link are in `settings.json` (mode 600). The page never shows them again.
+- The Microsoft token is never sent to an upload address, and redirects are not followed with it.
+- Who may hear a saved call is decided by the SharePoint site's members, not by the notetaker.
+- Alerts and the saving log carry counts, reasons and error types, no names, titles or links.
+- The app for joining meetings is separate, and its secret can read the organisation's chats.
+- Cortex's Microsoft credentials are given only to `cortex-graph`. Some of its permissions reach the whole tenant; the
+  code alone limits them to approved users.
 - The deploy key can only run the deploy script, but that script runs what is on `main`.
 
 ## Failure behaviour
@@ -74,6 +108,22 @@ beside them.
 | No speech recognition, or a configured language model that cannot be reached | The job is marked failed; **Retry** starts it again. With no language model configured, the record is stored without analysis. |
 | The notetaker restarts | A pause stays in force. Sending continues from its record on disk. |
 | The notetaker's record of what was sent is unreadable | Sending starts again from that moment; earlier unsent meetings stay unsent. |
+
+Saving to SharePoint:
+
+| What fails | What happens |
+|---|---|
+| One upload fails | Tried again with growing gaps, up to one hour. Other calls go on. A retry makes no second folder or copy. |
+| Microsoft throttles | The round ends and the wait Microsoft asks for is kept. |
+| The secret expired, or write access was removed | Nothing is lost: recordings wait on the server. The page says why, and an alert is sent. |
+| The recording cannot be made | Raw audio is kept and tried again for 7 days, and the call is not saved meanwhile. Then the audio is deleted and the text is saved without it, with an alert. |
+| `.m4a` cannot be made | A `.wav` is saved instead. It is about five times larger. |
+| Vexa cannot be reached | Nothing is saved. After an hour an alert is sent. |
+| A finished call stays unsaved | An alert after 3 hours, or 27 hours while `bangla` still has its audio. |
+| The notetaker restarts | It goes on from `calls.json`. |
+
+Each kind of alert is sent at most once a day while it lasts. "Saved without audio" is sent once for each such call.
+The page shows problems also with no alert link.
 
 ## The notetaker to Cortex contract
 

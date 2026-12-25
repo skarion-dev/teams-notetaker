@@ -10,6 +10,7 @@ The relay also keeps the meeting's audio for deploy/bilingual.py, which rewrites
 the transcript in Bangla and English after the meeting and then deletes it.
 Given a calendar's ICS link, Vexa joins its meetings by itself; the panel follows along.
 With an app in your Microsoft 365, it also joins the meetings anyone there starts (deploy/org_meetings.py).
+Turned on in the page, it saves each call to SharePoint and files it by candidate (deploy/archive.py).
 """
 import array
 import base64
@@ -33,6 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "deploy"))  # in the container: beside this
+from archive import Archive  # noqa: E402
 from org_meetings import OrgMeetings  # noqa: E402
 
 TEAMS_HOSTS = ("teams.microsoft.com", "teams.live.com", "teams.microsoft.us")
@@ -329,7 +331,7 @@ def add_to_meeting(state, url):
     return status, data
 
 
-def join_started(state, url):
+def join_started(state, url, title=None, note=None):
     """Join a meeting that has just started: "joined", "already" (it is in it), "busy" or what went wrong."""
     with JOINING:
         try:
@@ -341,6 +343,11 @@ def join_started(state, url):
         if not teams_link(url):
             return "not a Teams link"
         status, data = add_to_meeting(state, url)
+        if status < 300 and title and note:
+            try:
+                note(data.get("id"), title)
+            except OSError as e:  # it is in the meeting all the same
+                print(f"archive: a title was not kept ({type(e).__name__})", flush=True)
         return "joined" if status < 300 else str(data.get("detail") or f"Vexa answered {status}")
 
 
@@ -475,6 +482,21 @@ def saved_meetings():
             out.append({"id": m["id"], "start": m["start_time"], "lines": len(lines), "pending": pending,
                         "rewritten": final_lines(m["id"]) is not None})
     return sorted(out, key=lambda m: m["start"], reverse=True)
+
+
+def finished_meetings():
+    """Every meeting that is over, as deploy/archive.py wants them. Raises RuntimeError if Vexa cannot say."""
+    meetings, current = all_meetings(), active_meeting()
+    out = []
+    for m in meetings:
+        began = moment(m.get("start_time"))
+        if began is None or (current and m.get("native_meeting_id") == current):
+            continue
+        if m.get("status") not in ("completed", "failed") and not m.get("end_time"):
+            continue
+        out.append({"id": m["id"], "began": began, "ended": moment(m.get("end_time")),
+                    "title": (m.get("data") or {}).get("title"), "waiting": being_checked(m["id"])})
+    return out
 
 
 def as_text(lines, minutes_east):
@@ -733,6 +755,9 @@ class Panel(Base):
         if url.path == "/api/microsoft":
             org = getattr(self.server, "org", None)
             return self.reply(200, org.status()) if org else self.reply(404, {"detail": "not found"})
+        if url.path == "/api/archive":
+            archive = getattr(self.server, "archive", None)
+            return self.reply(200, archive.status()) if archive else self.reply(404, {"detail": "not found"})
         if url.path == "/api/calendar":
             try:
                 return self.reply(200, calendar_status())
@@ -748,6 +773,12 @@ class Panel(Base):
                 outcome = outbox.outcome(m["id"], moment(m["start"]))
                 if outcome in ("sent", "refused"):
                     m["cortex"] = outcome
+            archive = getattr(self.server, "archive", None)
+            stored = archive.calls() if archive else {}
+            for m in meetings:
+                entry = stored.get(str(m["id"]))  # Vexa may use a number again, so the start must agree too
+                if entry and int(entry["began"]) == int(moment(m["start"]) or 0):
+                    m["archive"] = entry
             return self.reply(200, {"meetings": meetings})
         one = re.fullmatch(r"/api/meetings/(\d+)(\.txt)?", url.path)
         if one:
@@ -781,6 +812,39 @@ class Panel(Base):
             problem = org.connect(str(asked["tenant"]), str(asked["client"]), str(asked["secret"]))
         except (ValueError, KeyError, TypeError):
             problem = "Fill in all three boxes."
+        self.reply(400 if problem else 200, {"detail": problem} if problem else {"ok": True})
+
+    def archiving(self, raw):
+        archive = getattr(self.server, "archive", None)
+        if not archive:
+            return self.reply(404, {"detail": "not found"})
+        try:
+            if self.path == "/api/archive/disconnect":
+                problem = archive.disconnect()
+            elif self.path == "/api/archive/connect":
+                wrong = "Fill in the boxes."
+                asked = json.loads(raw)
+                given = [asked[k] for k in ("tenant", "client", "secret", "site", "alert", "zone")]
+                if not all(isinstance(x, str) for x in given):
+                    raise TypeError
+                problem = archive.connect(*given, asked.get("told"))
+            elif self.path == "/api/archive/candidates":
+                wrong = "Send the list as text."
+                text = json.loads(raw)["text"]
+                if not isinstance(text, str):
+                    raise TypeError
+                problem = archive.set_candidates(text)
+            else:
+                wrong = "Choose a candidate."
+                asked = json.loads(raw)
+                name, yes = asked["name"], asked["yes"]
+                if not isinstance(name, str) or not isinstance(yes, bool):
+                    raise TypeError
+                problem = archive.decide(self.path.split("/")[3], name, yes)
+        except (ValueError, KeyError, TypeError):
+            problem = wrong
+        except OSError:
+            return self.reply(500, {"detail": "It could not be written to disk. Try again."})
         self.reply(400 if problem else 200, {"detail": problem} if problem else {"ok": True})
 
     def calendar(self, raw):
@@ -830,9 +894,19 @@ class Panel(Base):
             return self.calendar(raw)
         if self.path in ("/api/microsoft/connect", "/api/microsoft/disconnect"):
             return self.microsoft(raw)
+        if (self.path in ("/api/archive/connect", "/api/archive/disconnect", "/api/archive/candidates")
+                or re.fullmatch(r"/api/meetings/\d+/candidate", self.path)):
+            return self.archiving(raw)
         gone = re.fullmatch(r"/api/meetings/(\d+)/delete", self.path)
         if gone:
-            return self.reply(*delete_transcript(gone[1]))
+            status, answer = delete_transcript(gone[1])
+            archive = getattr(self.server, "archive", None)
+            if status == 200 and archive:
+                try:
+                    archive.forget(gone[1])
+                except OSError:
+                    return self.reply(500, {"detail": "Only part of it could be deleted. Press Delete again."})
+            return self.reply(status, answer)
         try:
             current = active_meeting()
         except RuntimeError as e:
@@ -879,6 +953,11 @@ PAGE = """<!doctype html>
  #past button{margin:0;padding:.1rem .6rem}
  summary{cursor:pointer}
  label{display:block;margin-top:.6rem}
+ input[type=checkbox]{width:auto;margin-right:.5rem}
+ textarea{width:100%;box-sizing:border-box;padding:.6rem;font:inherit}
+ pre{white-space:pre-wrap;overflow-wrap:anywhere}
+ #past .filed{flex-basis:100%;display:flex;flex-wrap:wrap;align-items:center;gap:.4rem 1rem}
+ #past .filed input{width:12rem;max-width:100%;padding:.1rem .4rem}
 </style>
 <h1>Notetaker</h1>
 <label for="url">Teams meeting link</label>
@@ -935,6 +1014,62 @@ PAGE = """<!doctype html>
  <button id="cal-off">Turn off</button>
 </div>
 </details>
+<h2>Save calls to SharePoint</h2>
+<p id="ar-state" hidden></p>
+<div id="ar-running" hidden>
+ <button id="ar-change">Change details</button>
+ <button id="ar-off">Turn off</button>
+</div>
+<div id="ar-setup" hidden>
+ <p>Every finished call can be saved to one SharePoint site: its recording and its text in a folder under
+ Calls, and a link to that folder under Candidates for each candidate it is about. That takes a second app
+ in your Microsoft 365, which may write to that one site and nothing else.</p>
+ <p><b>Pick a site only the right people can open: everyone who can open it can hear the calls.</b></p>
+ <ol>
+  <li>On <a href="https://entra.microsoft.com" target="_blank" rel="noopener">entra.microsoft.com</a> open
+   App registrations, New registration. Name it Skarion Call Storage (a separate app: it needs only this),
+   for this organization only, and Register.</li>
+  <li>API permissions, Add a permission, Microsoft Graph, <b>Application</b> permissions: tick Sites.Selected,
+   add it, then press Grant admin consent.</li>
+  <li>Give the app write access to the one site. An administrator who is a member of it opens
+   <a href="https://developer.microsoft.com/graph/graph-explorer" target="_blank" rel="noopener">Graph
+   Explorer</a>, signs in and consents to Sites.FullControl.All. First run this, with your site in it,
+   and copy the id from the answer:
+   <pre>GET https://graph.microsoft.com/v1.0/sites/yourcompany.sharepoint.com:/sites/YourSite</pre>
+   Then run this, with that id, and the app&rsquo;s Application (client) ID in place of APP ID:
+   <pre>POST https://graph.microsoft.com/v1.0/sites/{id}/permissions
+
+{"roles":["write"],"grantedToIdentities":[{"application":{"id":"APP ID",
+"displayName":"Skarion Call Storage"}}]}</pre></li>
+  <li>Certificates &amp; secrets, New client secret. Copy its <b>Value</b> at once.</li>
+  <li>Paste the app&rsquo;s two IDs (on its Overview), the secret and the site&rsquo;s link here.</li>
+ </ol>
+ <label for="ar-tenant">Directory (tenant) ID</label>
+ <input id="ar-tenant" autocomplete="off">
+ <label for="ar-client">Application (client) ID</label>
+ <input id="ar-client" autocomplete="off">
+ <label for="ar-secret">Client secret value (keep it private)</label>
+ <input id="ar-secret" type="password" autocomplete="off">
+ <label for="ar-site">SharePoint site link</label>
+ <input id="ar-site" type="url" placeholder="https://yourcompany.sharepoint.com/sites/Recruiting">
+ <label for="ar-alert">Teams alert link (optional)</label>
+ <input id="ar-alert" type="password" autocomplete="off">
+ <small>Says when calls are not being saved. In Teams, pick a channel, then Workflows,
+ &ldquo;When a Teams webhook request is received&rdquo;, and copy the link.</small>
+ <label><input id="ar-told" type="checkbox">The people in our meetings are told they are recorded and stored</label>
+ <button id="ar-connect">Turn on</button>
+</div>
+<p id="ar-msg" role="alert"></p>
+<details>
+<summary>Candidates</summary>
+<p>One per line: &ldquo;Name, other spelling&rdquo;. A full name in the meeting&rsquo;s title or among the speakers
+files the call by itself; anything less certain waits for you under Saved transcripts.</p>
+<label for="ar-names">Candidates, one per line</label>
+<textarea id="ar-names" rows="6"></textarea>
+<button id="ar-save">Save list</button>
+<p id="ar-saved" role="status"></p>
+</details>
+<datalist id="ar-listed"></datalist>
 <h2>Saved transcripts</h2>
 <p id="past-note">Loading&hellip;</p>
 <p id="past-msg" role="alert"></p>
@@ -974,7 +1109,8 @@ async function showLines(box, id) {
   if (r.ok) box.replaceChildren(...(await r.json()).lines.map(line));
 }
 async function drop(m, when, button) {
-  const sent = m.cortex === 'sent' ? ' The copy sent to Cortex stays there.' : '';
+  const sent = (m.cortex === 'sent' ? ' The copy sent to Cortex stays there.' : '')
+    + (m.archive?.url ? ' The copy in SharePoint stays there.' : '');
   if (!confirm(`Delete the transcript of ${when}? This cannot be undone.${sent}`)) return;
   button.disabled = true;
   const r = await fetch(`/api/meetings/${m.id}/delete`, {method:'POST', headers:{'X-Panel':'1'}});
@@ -982,12 +1118,63 @@ async function drop(m, when, button) {
   button.disabled = false;
   loadSaved();
 }
+async function decide(id, name, yes) {
+  const r = await fetch(`/api/meetings/${id}/candidate`,
+    {method:'POST', headers:{'X-Panel':'1'}, body: JSON.stringify({name, yes})});
+  $('past-msg').textContent = r.ok ? '' : String((await r.json()).detail || r.status);
+  if (r.ok) { loadSaved(); loadArchive(); setTimeout(loadSaved, 3000); }  // the links are made just after
+  return r.ok;
+}
+function button(text, label, act) {
+  const b = document.createElement('button');
+  b.textContent = text;
+  b.setAttribute('aria-label', label);
+  b.onclick = act;
+  return b;
+}
+function span(...parts) {
+  const s = document.createElement('span');
+  s.append(...parts);
+  return s;
+}
+function storage(m, when) {
+  const a = m.archive, row = document.createElement('div'), input = document.createElement('input');
+  row.className = 'filed';
+  if (a.url && a.url.startsWith('https://')) {
+    const open = document.createElement('a');
+    open.href = a.url;
+    open.target = '_blank';
+    open.rel = 'noopener';
+    open.textContent = 'Open in SharePoint';
+    row.append(open);
+  }
+  if (a.saving) row.append(span('Saving to SharePoint\u2026'));
+  if (a.url && !a.audio) row.append(span('no audio'));
+  for (const name of a.filed) row.append(span(`Filed under: ${name} `,
+    button('Remove', `Remove ${name} from the call of ${when}`, () => decide(m.id, name, false))));
+  for (const name of a.maybe) row.append(span(`About ${name}? `,
+    button('Yes', `Yes, the call of ${when} is about ${name}`, () => decide(m.id, name, true)), ' ',
+    button('No', `No, the call of ${when} is not about ${name}`, () => decide(m.id, name, false))));
+  const add = async () => {
+    const name = input.value.trim();
+    if (name && await decide(m.id, name, true)) input.value = '';
+  };
+  input.dataset.id = m.id;
+  input.setAttribute('list', 'ar-listed');
+  input.setAttribute('aria-label', `Candidate to file the call of ${when} under`);
+  input.placeholder = 'Add candidate';
+  input.onkeydown = e => { if (e.key === 'Enter') { input.blur(); add(); } };
+  row.append(span(input, ' ', button('Add', `Add a candidate to the call of ${when}`, add)));
+  return row;
+}
 let listed = null;
 async function loadSaved() {
   const r = await fetch('/api/meetings');
   if (!r.ok) { $('past-note').textContent = 'Could not load saved transcripts.'; listed = null; return; }
   const {meetings} = await r.json();
   if (JSON.stringify(meetings) === listed) return;  // redrawing would close what is being read
+  if (document.activeElement?.matches('#past input')) return;  // nor take away what is being typed
+  const typed = new Map([...document.querySelectorAll('#past input')].map(i => [i.dataset.id, i.value]));
   listed = JSON.stringify(meetings);
   const open = new Set([...document.querySelectorAll('#past details[open]')].map(d => d.dataset.id));
   $('past-note').textContent = meetings.length ? '' : 'Nothing saved yet.';
@@ -1014,9 +1201,65 @@ async function loadSaved() {
       note.textContent = m.cortex === 'sent' ? 'Sent to Cortex' : 'Refused by Cortex';
       item.append(note);
     }
+    if (m.archive) {
+      const row = storage(m, when);
+      row.querySelector('input').value = typed.get(String(m.id)) || '';
+      item.append(row);
+    }
     return item;
   }));
 }
+let archive = {}, changing = false, edited = false;
+function showArchive() {
+  $('ar-state').hidden = $('ar-running').hidden = !archive.on;
+  $('ar-setup').hidden = archive.on && !changing;
+  $('ar-connect').textContent = archive.on ? 'Save details' : 'Turn on';
+  if (!archive.on) return;
+  const waiting = archive.waiting === 1 ? '1 call is' : `${archive.waiting} calls are`;
+  $('ar-state').textContent = `On, saving to ${archive.site}. ${waiting} waiting to be saved.`
+    + (archive.problem ? ' Problem: ' + archive.problem : '');
+}
+async function loadArchive() {
+  const r = await fetch('/api/archive');
+  if (!r.ok) return;
+  archive = await r.json();
+  showArchive();
+  $('ar-listed').replaceChildren(...archive.candidates.map(x => new Option(x.split(',')[0])));
+  if (!edited && document.activeElement !== $('ar-names')) $('ar-names').value = archive.candidates.join('\\n');
+}
+async function archivePost(path, body) {
+  const r = await fetch('/api/archive/' + path,
+    {method:'POST', headers:{'X-Panel':'1'}, body: JSON.stringify(body || {})});
+  return r.ok ? '' : String((await r.json()).detail || r.status);
+}
+$('ar-names').oninput = () => { edited = true; $('ar-saved').textContent = ''; };
+$('ar-save').onclick = async () => {
+  const sent = $('ar-names').value, problem = await archivePost('candidates', {text: sent});
+  $('ar-saved').textContent = problem || 'Saved.';
+  if (!problem && $('ar-names').value === sent) edited = false;
+  loadArchive(); loadSaved(); setTimeout(loadSaved, 3000);
+};
+$('ar-connect').onclick = async () => {
+  $('ar-msg').textContent = 'Checking with Microsoft\u2026';
+  const problem = await archivePost('connect', {tenant: $('ar-tenant').value, client: $('ar-client').value,
+    secret: $('ar-secret').value, site: $('ar-site').value, alert: $('ar-alert').value,
+    zone: Intl.DateTimeFormat().resolvedOptions().timeZone, told: $('ar-told').checked});
+  $('ar-msg').textContent = problem;
+  if (!problem) {
+    $('ar-secret').value = $('ar-alert').value = '';
+    $('ar-told').checked = changing = false;
+  }
+  loadArchive();
+};
+$('ar-change').onclick = () => { changing = !changing; showArchive(); };
+$('ar-off').onclick = async () => {
+  if (!confirm(`Turn off saving to SharePoint? Recordings not saved yet are deleted (calls not saved yet: ${
+    archive.waiting}). What is already in SharePoint stays there.`)) return;
+  $('ar-msg').textContent = await archivePost('disconnect');
+  changing = false;
+  loadArchive(); loadSaved();
+};
+loadArchive(); setInterval(loadArchive, 10000);
 async function loadCalendar() {
   const r = await fetch('/api/calendar');
   if (!r.ok) return;
@@ -1099,6 +1342,18 @@ def start_sending(panel):
         threading.Thread(target=outbox.run, daemon=True).start()
 
 
+def start_archive(panel):
+    """Start the thread that saves calls to SharePoint; it idles until turned on. Nothing here may stop the panel."""
+    if not CFG["data_dir"]:
+        return
+    try:
+        panel.archive = Archive(os.path.join(CFG["data_dir"], "archive"), finished_meetings, saved_lines, as_text)
+    except Exception as e:  # the type only: a message could carry what the files hold
+        print(f"archive: calls are not saved ({type(e).__name__})", flush=True)
+        return
+    threading.Thread(target=panel.archive.run, daemon=True).start()
+
+
 def main():
     missing = [k for k in ("vexa_key", "relay_token", "password") if not CFG[k]]
     if missing:
@@ -1110,8 +1365,10 @@ def main():
           recorder)
     threading.Thread(target=watch, args=(state,), daemon=True).start()
     start_sending(panel)
+    start_archive(panel)
+    note = panel.archive.note_title if getattr(panel, "archive", None) else None
     panel.org = OrgMeetings(os.path.join(os.path.dirname(CFG["state_file"]), "microsoft.json"),
-                            lambda url: join_started(state, url))
+                            lambda url, title: join_started(state, url, title, note))
     threading.Thread(target=panel.org.run, daemon=True).start()
     threading.Event().wait()
 

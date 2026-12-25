@@ -83,15 +83,16 @@ class Meetings(unittest.TestCase):
             self.addCleanup(setattr, o, name, getattr(o, name))
             setattr(o, name, value)
         Microsoft.chats, Microsoft.messages, Microsoft.asked, Microsoft.refuse = {}, {}, [], {"room": 404}
-        self.joins, self.answer = [], "joined"
+        self.joins, self.titles, self.answer = [], [], "joined"
         self.path = os.path.join(tempfile.mkdtemp(), "microsoft.json")
         quiet = contextlib.redirect_stdout(io.StringIO())
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
         self.org = self.start()
 
-    def join(self, link):
+    def join(self, link, title):
         self.joins.append(link)
+        self.titles.append(title)
         return self.answer
 
     def start(self):
@@ -129,6 +130,7 @@ class Meetings(unittest.TestCase):
         Microsoft.messages = thread("now", event())
         self.assertEqual(self.look(3), [LINK.format("now")])
         self.assertEqual(self.org.status()["last"]["result"], "joined")
+        self.assertEqual(self.titles, ["now"])
         self.org = self.start()
         self.assertEqual(self.look(), [LINK.format("now")])  # nor again after a restart
 
@@ -144,9 +146,10 @@ class Meetings(unittest.TestCase):
 
     def test_a_meeting_whose_chat_is_old_is_noticed_once_something_is_written_in_it(self):
         self.connect()
-        Microsoft.chats = {"ana": [chat("weekly", updated=90000, written=10)]}
+        Microsoft.chats = {"ana": [{**chat("weekly", updated=90000, written=10), "topic": ""}]}
         Microsoft.messages = thread("weekly", said(), event())
         self.assertEqual(self.look(), [LINK.format("weekly")])
+        self.assertEqual(self.titles, [None])
 
     def test_leaves_other_chats_and_meetings_alone(self):
         self.connect()
@@ -239,6 +242,20 @@ class PanelAndJoining(unittest.TestCase):
         t.Vexa.bots[:] = [{"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"}]
         self.assertEqual(n.join_started(self.state, link), "already")
         self.assertEqual(n.join_started(self.state, LINK.format("y")), "busy")
+
+    def test_the_title_of_a_joined_meeting_is_passed_on(self):
+        noted = []
+        for title in (None, "Interview Jane Doe"):
+            t.Vexa.bots.clear()
+            self.assertEqual(n.join_started(self.state, LINK, title, lambda *x: noted.append(x)), "joined")
+        self.assertEqual(noted, [(7, "Interview Jane Doe")])
+
+        def full_disk(*given):
+            raise OSError
+
+        t.Vexa.bots.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(n.join_started(self.state, LINK, "x", full_disk), "joined")
 
 
 if __name__ == "__main__":

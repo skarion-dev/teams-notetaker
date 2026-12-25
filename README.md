@@ -3,7 +3,8 @@
 Two parts share this repository.
 
 - **Notetaker** (`notetaker.py`, `deploy/`): a [Vexa](https://github.com/Vexa-ai/vexa) bot that joins a Microsoft
-  Teams meeting only when someone pastes its link, with Pause, Resume and Leave, and keeps the transcript.
+  Teams meeting when someone pastes its link, or by itself when set up to, with Pause, Resume and Leave, and keeps
+  the transcript. It can also save each call's audio and transcript to SharePoint, filed by candidate.
 - **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
   It has one shared administrator sign-in.
 
@@ -16,18 +17,23 @@ flowchart LR
   P[notetaker page] -->|join, pause, leave| V
   D -->|transcripts| P
   D -.->|finished meeting text, only when switched on| C[Cortex API]
+  R -.->|meeting audio| B[bilingual.py]
+  B -.->|recording, only when switched on| A[archive.py]
+  D -.->|transcripts| A
+  A -.-> SP[SharePoint site]
   C --> S[(Cortex data volume)]
   K[Cortex worker] <--> S
 ```
 
 The only link between the two is that the notetaker can send the text of a finished meeting to Cortex. No audio is
-sent. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+sent to Cortex. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Status
 
 | Part | State |
 |---|---|
 | Notetaker | In use. The changes that add sending to Cortex have been tested with stand-ins, not on a real meeting. |
+| Saving to SharePoint | Built. Off until switched on. Tested against a stand-in only, never a real Microsoft tenant. |
 | Cortex | Built and tested on synthetic data. Not live. Off unless switched on. No real speech or language model and no live Microsoft Graph has been tried. |
 
 What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
@@ -37,9 +43,11 @@ What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
 | Path | What it is |
 |---|---|
 | `notetaker.py` | The notetaker page, the pause relay and the sending to Cortex. Python standard library only. |
+| `deploy/archive.py`, `deploy/bilingual.py` | Saving to SharePoint. The recording, and the Bangla rewrite after a meeting. |
+| `deploy/org_meetings.py` | Joining the meetings anyone in the organisation starts. |
 | `deploy/` | The server: compose file, setup and deploy scripts, the Teams fixes for Vexa's bot, `check.py`. |
 | `cortex/` | Cortex: API, web page, worker, Graph polling, desktop dictation, scripts and tests. See [cortex/README.md](cortex/README.md). |
-| `test_notetaker.py`, `test_deploy.py` | Tests for the notetaker and the deploy script. |
+| `test_*.py` | Tests for the notetaker, saving to SharePoint, the recording and rewrite, joining and the deploy script. |
 | `.github/workflows/ci-cd.yml` | Tests, then deploy. |
 | `docs/` | [Developer guide](docs/DEVELOPER_GUIDE.md), [plan](docs/PLAN.md), [architecture](docs/ARCHITECTURE.md), [operations](docs/OPERATIONS.md). |
 
@@ -54,8 +62,37 @@ What is and is not verified is listed in [docs/PLAN.md](docs/PLAN.md).
    read it, press **Download .txt**, or press **Delete** to remove its text for good. When sending to Cortex is on, a meeting is also marked **Sent to Cortex** or
    **Refused by Cortex**.
 
-Tell the people in the meeting that it is being transcribed. Do not connect a calendar to Vexa: that is what would make
-it join meetings by itself.
+Tell the people in the meeting that it is being transcribed, and that it is recorded and stored if saving is on.
+
+The notetaker can also join by itself. Both ways are set up on its page:
+
+- **Join meetings automatically:** with an app in your Microsoft 365, it joins meetings that anyone in your
+  organisation starts, also with Meet now.
+- **Also join meetings on your calendar:** paste a calendar's ICS link, and it joins the meetings in it that have a
+  meeting link.
+
+The live text is English only. If someone spoke Bangla, the transcript is rewritten in Bangla and English after the
+meeting (`deploy/bilingual.py`, which needs its two models on the server).
+
+## Save calls to SharePoint
+
+Off until you turn it on under **Save calls to SharePoint** on the notetaker page
+([setup](docs/OPERATIONS.md#turn-on-saving-to-sharepoint)). From then on each finished call is saved once to one
+SharePoint site:
+
+| Where | What |
+|---|---|
+| `Calls/2026/2026-12-24 1430 Interview Jane Doe (17)/` | `audio.m4a` (or `audio.wav`) and `transcript.txt` |
+| `Candidates/Jane Doe/` | A `.url` link to that folder, one for each call about this person. The files are not copied. |
+
+- **Candidates.** Enter them on the page, one per line, `Name, other spelling`. Cortex is not needed. A name of two
+  words or more that is in the meeting's title, or is a speaker's name, files the call by itself.
+- **Unclear names.** A first name, a name only said aloud, or one that two candidates share is not filed. Under
+  **Saved transcripts** the call asks **About X?** Press **Yes** or **No**. You can also **Remove** a candidate or
+  **Add candidate**. Once you have decided, automatic matching leaves that call alone.
+- **Later names.** Saving the list also matches earlier saved calls that are filed under nobody and not reviewed.
+- **On the page.** A stored call has **Open in SharePoint**, and says so while it is saving or has no audio.
+- **Paused** speech is in neither the recording nor the transcript.
 
 ## If something goes wrong
 
@@ -64,7 +101,8 @@ it join meetings by itself.
 | Page does not load | On the server, run `docker compose ps` in `~/teams-notetaker/deploy`, and check that the service that publishes the page to the web is running. |
 | "Paste a Microsoft Teams meeting link" | Outlook may have wrapped the link in a `safelinks` address. Copy it from Teams. |
 | Status goes back to "Not in a meeting" | The bot could not get in. Check the link, or whether the host's organisation blocks bots. |
-| In the meeting but no text | Wait for "Transcribing" in the status line. The model is English only. |
+| In the meeting but no text | Wait for "Transcribing" in the status line. The live model is English only. |
+| A call is not in SharePoint | See [failures](docs/OPERATIONS.md#recover-from-failures). Calls from before switch-on are never saved. |
 | Text arrives late | Speech is processed on the server's own processor. It lags when the server is busy; `base.en` is faster (see below). |
 | A name is spelled wrong | Add it to `NAMES` in `.env`, then run `docker compose up -d notetaker`. |
 
@@ -185,11 +223,15 @@ with `base.en`, both with names and silence skipping.
 
 - One meeting at a time.
 - A few seconds of text are lost around each pause.
-- The notetaker does not save audio. The transcript is kept in Vexa's database on the server.
+- The transcript is kept in Vexa's database on the server. Audio stays on the server only until the Bangla rewrite is
+  done and, with saving on, until SharePoint has the recording.
+- Everyone who can open the SharePoint site can read and hear every call. Choose the site's members to match.
+- **Delete** on the notetaker page leaves the SharePoint copy. Delete that in SharePoint.
+- Nothing from before saving was switched on is stored, also not later.
 - Vexa saves raw meeting audio for its own debugging by default, even with recording off.
   `deploy/setup.sh` switches that off, so run it again after any reinstall or upgrade.
 - Every container is memory-capped.
-- The notetaker's speech model understands English only.
+- The live speech model understands English only. Bangla is written after the meeting.
 - Cortex has one shared administrator token: whoever has it can read and delete everything. No real candidate data
   goes into Cortex on a shared address until each person signs in as themselves.
 - Deleting something in Cortex does not delete the notetaker's own copy of the transcript.
@@ -199,6 +241,7 @@ with `base.en`, both with names and silence skipping.
 GitHub runs these. From the repository root:
 
 ```bash
+pip install numpy av   # without them the recording tests are skipped
 python3 -m unittest -v
 node --test deploy/test_teams_patch.cjs
 ```

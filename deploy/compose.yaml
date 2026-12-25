@@ -125,7 +125,7 @@ services:
       RELAY_TOKEN: ${RELAY_TOKEN}
       PANEL_PASSWORD: ${PANEL_PASSWORD}
       STATE_FILE: /data/state.json
-      DATA_DIR: /data  # keeps each meeting's audio until bangla has looked at it
+      DATA_DIR: /data  # each meeting's audio until bangla is done with it, and recordings waiting for SharePoint
       NAMES: ${NAMES:-}  # names and words to listen for, e.g. your company and your team
       # Sending finished meetings to Cortex: off unless all three have a value (see cortex_on in notetaker.py).
       # With the cortex profile on, the address and token are those of the Cortex above unless .env says otherwise.
@@ -138,6 +138,7 @@ services:
     volumes:
       - ../notetaker.py:/app/notetaker.py:ro
       - ./org_meetings.py:/app/org_meetings.py:ro
+      - ./archive.py:/app/archive.py:ro
       - panel:/data
 
   # Rewrites a finished meeting's transcript when someone spoke Bangla. Idle, it uses next to nothing.

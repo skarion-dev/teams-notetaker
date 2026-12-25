@@ -6,7 +6,10 @@ import io
 import json
 import os
 import random
+import re
+import shutil
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
@@ -402,6 +405,133 @@ class Tests(unittest.TestCase):
         self.assertEqual(Vexa.calls[-1][:2], ("DELETE", "/bots/teams/19%3Ameeting_x%40thread.v2"))
 
 
+class StandInArchive:
+    """What the panel asks of deploy/archive.py, noted down."""
+
+    def __init__(self):
+        self.asked, self.stored, self.problem = [], {}, None
+
+    def status(self):
+        return {"on": False, "candidates": []}
+
+    def calls(self):
+        return self.stored
+
+    def __getattr__(self, name):
+        if name not in ("connect", "disconnect", "set_candidates", "decide", "forget"):
+            raise AttributeError(name)
+
+        def asked(*given):
+            self.asked.append((name, *given))
+            return None if name in ("disconnect", "forget") else self.problem
+
+        return asked
+
+
+class Storing(unittest.TestCase):
+    setUp = Tests.setUp
+    tearDown = Tests.tearDown
+    ui = Tests.ui
+
+    DETAILS = {"tenant": "t", "client": "c", "secret": "s", "site": "u", "alert": "", "zone": "Asia/Dhaka",
+               "told": True}
+    ROUTES = (("/api/archive/connect", DETAILS), ("/api/archive/disconnect", None),
+              ("/api/archive/candidates", {"text": "Jane Doe"}),
+              ("/api/meetings/2/candidate", {"name": "Jane Doe", "yes": False}))
+
+    def archive(self):
+        self.servers[2].archive = StandInArchive()
+        return self.servers[2].archive
+
+    def test_routes_are_missing_without_an_archive(self):
+        self.assertEqual(self.ui("GET", "/api/archive")[0], 404)
+        for path, body in self.ROUTES:
+            self.assertEqual(self.ui("POST", path, body)[0], 404, path)
+
+    def test_routes_are_guarded(self):
+        archive = self.archive()
+        self.assertEqual(self.ui("GET", "/api/archive", password="wrong")[0], 401)
+        for path, body in self.ROUTES:
+            self.assertEqual(self.ui("POST", path, body, password="wrong")[0], 401, path)
+            self.assertEqual(self.ui("POST", path, body, csrf=False)[0], 403, path)
+        self.assertEqual(archive.asked, [])
+
+    def test_routes_reach_the_archive(self):
+        archive = self.archive()
+        self.assertEqual(json.loads(self.ui("GET", "/api/archive")[1]), {"on": False, "candidates": []})
+        for path, body in self.ROUTES:
+            self.assertEqual(self.ui("POST", path, body)[0], 200, path)
+        self.assertEqual(archive.asked, [("connect", "t", "c", "s", "u", "", "Asia/Dhaka", True), ("disconnect",),
+                                         ("set_candidates", "Jane Doe"), ("decide", "2", "Jane Doe", False)])
+        archive.problem = "No such site."
+        status, raw = self.ui("POST", "/api/archive/connect", self.DETAILS)
+        self.assertEqual((status, json.loads(raw)), (400, {"detail": "No such site."}))
+
+    def test_wrong_bodies_are_refused(self):
+        archive = self.archive()
+        wrong = {"/api/archive/connect": [None, [], {}, {**self.DETAILS, "secret": 1}],
+                 "/api/archive/candidates": [None, {}, {"text": ["a"]}, "a"],
+                 "/api/meetings/2/candidate": [None, {"name": "a"}, {"name": "a", "yes": "no"},
+                                               {"name": 1, "yes": True}]}
+        for path, bodies in wrong.items():
+            for body in bodies:
+                status, raw = self.ui("POST", path, body)
+                self.assertEqual(status, 400, (path, body))
+                self.assertTrue(json.loads(raw)["detail"])
+        self.assertEqual(archive.asked, [])
+
+    def test_a_deleted_meeting_is_forgotten(self):
+        archive = self.archive()
+        Vexa.going = {1}
+        self.addCleanup(setattr, Vexa, "going", set())
+        self.addCleanup(setattr, Vexa, "deleted", set())
+        self.assertEqual(self.ui("POST", "/api/meetings/1/delete")[0], 409)
+        self.assertEqual(self.ui("POST", "/api/meetings/2/delete")[0], 200)
+        self.assertEqual(archive.asked, [("forget", "2")])
+
+    def test_a_stored_call_is_shown_with_its_meeting_only(self):
+        archive = self.archive()
+        entry = {"began": n.moment("2026-12-24T17:37:16Z") + 0.4, "url": "https://x", "audio": True}
+        archive.stored = {"2": entry, "1": entry}  # meeting 1 began at another time: its number was used before
+        listed = {m["id"]: m.get("archive") for m in json.loads(self.ui("GET", "/api/meetings")[1])["meetings"]}
+        self.assertEqual((listed[2], listed[1]), (entry, None))
+
+    def test_finished_meetings_are_those_over_and_not_running(self):
+        self.addCleanup(setattr, Vexa, "meetings", Vexa.meetings)
+        Vexa.meetings = [ended(2, data={"title": "Interview"}, end_time="2026-12-24T18:00:00Z"), ended(3),
+                         ended(4, None), ended(5, status="active"),
+                         ended(6, native_meeting_id="19:now@thread.v2")]
+        Vexa.bots.append({"native_meeting_id": "19:now@thread.v2"})
+        data = tempfile.mkdtemp()
+        n.CFG["data_dir"] = data
+        os.makedirs(os.path.join(data, "audio", "3"))
+        began = n.moment("2026-12-24T17:37:16Z")
+        self.assertEqual(n.finished_meetings(), [
+            {"id": 2, "began": began, "ended": n.moment("2026-12-24T18:00:00Z"), "title": "Interview",
+             "waiting": False},
+            {"id": 3, "began": began, "ended": None, "title": None, "waiting": True}])
+
+    def test_finished_meetings_raises_while_vexa_is_away(self):
+        n.CFG["vexa"] = "http://127.0.0.1:1"
+        with self.assertRaises(RuntimeError):
+            n.finished_meetings()
+
+    def test_storage_starts_only_with_a_data_folder_and_never_stops_the_panel(self):
+        panel = self.servers[2]
+        with unittest.mock.patch.dict(n.CFG, data_dir=""):
+            n.start_archive(panel)
+        self.assertIsNone(getattr(panel, "archive", None))
+        log = io.StringIO()
+        with unittest.mock.patch.dict(n.CFG, data_dir=tempfile.mkdtemp()), contextlib.redirect_stdout(log):
+            with unittest.mock.patch.object(n, "Archive", side_effect=KeyError("private")):
+                n.start_archive(panel)
+            self.assertIsNone(getattr(panel, "archive", None))
+            with unittest.mock.patch("threading.Thread") as thread:
+                n.start_archive(panel)
+        thread.assert_called_once_with(target=panel.archive.run, daemon=True)
+        self.assertNotIn("private", log.getvalue())
+
+
 class Cortex(n.Base):
     got, answers = [], []  # answers: statuses to give before going back to 200
 
@@ -657,6 +787,15 @@ class Sending(unittest.TestCase):
         self.assertNotIn("cortex", listed())
         self.servers[2].outbox = self.outbox
         self.assertEqual(listed()["cortex"], "sent")
+
+
+class PageScript(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_the_pages_script_parses(self):
+        """A stray backslash in PAGE would leave every button dead."""
+        script = re.search(r"<script>(.*)</script>", n.PAGE, re.S)[1]
+        done = subprocess.run(["node", "--check", "-"], input=script.encode(), capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
 
 
 if __name__ == "__main__":

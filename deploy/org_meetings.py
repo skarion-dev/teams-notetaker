@@ -4,10 +4,14 @@ Teams writes "Meeting started" into a meeting's chat. An app registered in your 
 at everyone's most recently active meeting chats for that line and hands the meeting's link to the notetaker.
 Microsoft leaves such system lines out of a chat's preview and message feed, so the chat itself is read.
 
+Meetings the lists in privacy.py mark as private are left alone: by their title or organiser before a message is
+read, by who started them or is in their chat before the notetaker is sent. Their titles are never kept or logged.
+
 The app needs the application permissions User.Read.All and Chat.Read.All, so the secret kept on the server
-could read every chat in the organisation. Nothing from the chats is stored but the name of the last meeting.
-Standard library only.
+could read every chat in the organisation. An app with any other permission is turned away. Nothing from the chats
+is stored but the name of the last meeting. Standard library only.
 """
+import base64
 import json
 import os
 import re
@@ -19,9 +23,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode
 
+from privacy import Privacy
+
 LOGIN = "https://login.microsoftonline.com"
 GRAPH = "https://graph.microsoft.com/v1.0"
-PEOPLE = "/users?$select=id,userType,accountEnabled&$top=999"
+PEOPLE = "/users?$select=id,userType,accountEnabled,mail,userPrincipalName,department&$top=999"
+PERMISSIONS = {"Chat.Read.All", "User.Read.All"}  # all the app may be allowed to do
 CHATS = "/users/{}/chats?$top=20&$expand=lastMessagePreview"  # comes back with recently active chats first
 EVERY = 10  # seconds, at least, from one look at everyone to the next
 PACE = 0.1  # seconds each reader waits between two people; Teams allows an app 20 requests a second
@@ -75,6 +82,16 @@ def iso(at):
     return datetime.fromtimestamp(at, timezone.utc).isoformat() if at else None
 
 
+def extra_permissions(token):
+    """What the app may do beyond what it needs. Only advice, so the token is not verified."""
+    try:
+        claims = token.split(".")[1]
+        roles = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["roles"]
+        return sorted(set(roles) - PERMISSIONS)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return []
+
+
 def call_event(message):
     """(started or ended, call id, who by, when) for a call's system message, else None."""
     detail = (message or {}).get("eventDetail") or {}
@@ -86,9 +103,10 @@ def call_event(message):
 
 
 class OrgMeetings:
-    def __init__(self, path, join, pace=PACE):
+    def __init__(self, path, join, pace=PACE, privacy=None):
         """join(link, title) answers "joined", "already" (it is in that meeting), "busy" or what went wrong."""
         self.path, self.join, self.pace, self.lock = path, join, pace, threading.Lock()
+        self.privacy = privacy or Privacy(os.path.join(os.path.dirname(path), "private.json"))
         self.tries = {}  # meeting -> failed attempts
         self._forget()
         try:
@@ -99,8 +117,9 @@ class OrgMeetings:
 
     def _forget(self):
         self.saved, self.access, self.expires = {}, None, 0
-        self.people, self.listed = [], 0
-        self.checked = self.error = self.last = None
+        self.people, self.records, self.listed, self.extra = [], {}, 0, []
+        self.checked = self.error = self.last = self.last_chat = None
+        self.skipped = set()  # calls, or chats whose messages were never read, left alone as private
         self.wait = 0
 
     def on(self):
@@ -109,8 +128,12 @@ class OrgMeetings:
     def status(self):
         if not self.on():
             return {"on": False}
-        return {"on": True, "people": len(self.people), "checked": iso(self.checked), "error": self.error,
-                "last": self.last}
+        last = self.last  # the lists may have changed since it was noted
+        status = {"on": True, "people": len(self.people), "checked": iso(self.checked), "error": self.error,
+                  "last": None if last and self.privacy.title(last["title"]) else last, "skipped": len(self.skipped)}
+        if self.extra:
+            status["extra"] = self.extra
+        return status
 
     def _save(self):
         temp = self.path + ".tmp"
@@ -125,22 +148,32 @@ class OrgMeetings:
             return "Each ID looks like 00000000-0000-0000-0000-000000000000. Copy both from the app's Overview."
         if not secret or ID.fullmatch(secret):
             return "Paste the secret's Value, not its Secret ID."
+        if self.privacy.error:
+            return self.privacy.error
         with self.lock:
             before = self.saved
             self._forget()
             self.saved = {"tenant": tenant, "client": client, "secret": secret, "done": []}
             try:
+                self._token()
+                if self.extra:
+                    raise Refused(0, f"The app has permissions it does not need: {', '.join(self.extra)}. "
+                                     "Remove them from the app, then try again.")
                 self._try_reading()
             except (Refused, OSError) as e:
-                self.saved, self.access = before, None
+                self._forget()
+                self.saved = before
                 return str(e) if isinstance(e, Refused) else "Could not reach Microsoft. Try again."
             self._save()
         return None
 
     def _try_reading(self):
         people = self._people(time.time())
+        asked = [p for p in people if not self._private(p)]
+        if people and not asked:  # everyone is private, so there is nobody to try
+            return
         refused = Refused(0, "Microsoft lists nobody in this organisation.")
-        for person in people[:5]:  # an account without Teams has no chats to ask for
+        for person in asked[:5]:  # an account without Teams has no chats to ask for
             try:
                 return self._get(CHATS.format(person))
             except Refused as e:
@@ -159,6 +192,7 @@ class OrgMeetings:
                              {"client_id": self.saved["client"], "client_secret": self.saved["secret"],
                               "grant_type": "client_credentials", "scope": "https://graph.microsoft.com/.default"})
             self.access, self.expires = tokens["access_token"], time.time() + tokens.get("expires_in", 0)
+            self.extra = extra_permissions(self.access)
         return self.access
 
     def _get(self, path):
@@ -172,14 +206,42 @@ class OrgMeetings:
     def _people(self, now):
         """The ids of the organisation's own people."""
         if not self.people or now - self.listed > PEOPLE_FOR:
-            found, page = [], PEOPLE
+            found, records, page = [], {}, PEOPLE
             while page:
                 answer = self._get(page)
-                found += [u["id"] for u in answer.get("value", [])
-                          if u.get("userType") != "Guest" and u.get("accountEnabled") is not False]
+                for u in answer.get("value", []):
+                    records[u["id"]] = u  # guests too: one may be in a chat
+                    if u.get("userType") != "Guest" and u.get("accountEnabled") is not False:
+                        found.append(u["id"])
                 page = answer.get("@odata.nextLink")
-            self.people, self.listed = found, now
+            self.people, self.records, self.listed = found, records, now
         return self.people
+
+    def _private(self, user):
+        """Whether the lists name this person, by email or department."""
+        record = self.records.get(user, {})
+        return (self.privacy.person(record.get("mail"), record.get("department"))
+                or self.privacy.person(record.get("userPrincipalName")))
+
+    def _private_member(self, chat):
+        """Whether anyone in the chat is private. Raises if who is in it cannot be told."""
+        page, seen = f"/chats/{quote(chat, safe='')}/members", False
+        while page:
+            answer = self._get(page)
+            for member in answer.get("value", []):
+                seen = True
+                if self._private(member.get("userId")) or self.privacy.person(member.get("email")):
+                    return True
+            page = answer.get("@odata.nextLink")
+        if not seen:  # a meeting's chat is never empty
+            raise ValueError("no members")
+        return False
+
+    def _skip(self, chat, call):
+        """Count a private meeting, and keep nothing that names it."""
+        self.skipped.add(call)
+        if self.last_chat == chat:
+            self.last = self.last_chat = None
 
     def _consider(self, chat, ours, now):
         """Send the notetaker to this chat's meeting if one of our people's has just started.
@@ -191,19 +253,40 @@ class OrgMeetings:
                      seconds((chat.get("lastMessagePreview") or {}).get("createdDateTime")))
         if chat.get("chatType") != "meeting" or not meeting.get("joinWebUrl") or now - active > FRESH:
             return False
+        organizer = (meeting.get("organizer") or {}).get("id")
+        if self.privacy.title(chat.get("topic")) or self._private(organizer):
+            self._skip(chat["id"], chat["id"])  # before a message is read
+            return False
         messages = self._get(f"/chats/{quote(chat['id'], safe='')}/messages?$top=30").get("value", [])  # newest first
         event = next(filter(None, map(call_event, messages)), None)
         if not event:
             return True
         kind, call, starter, at = event
-        organizer = (meeting.get("organizer") or {}).get("id")
         if kind != "started" or now - at > FRESH or not ours & {starter, organizer}:
             return True
         call = call or f"{chat['id']} {int(at)}"
         if call in self.saved["done"] or self.tries.get(call, 0) >= TRIES:
             return True
-        result = self.join(meeting["joinWebUrl"], chat.get("topic") or None)
+        if self._private(starter):
+            self._skip(chat["id"], call)
+            return True
+        if self.privacy.people:
+            try:
+                private = self._private_member(chat["id"])
+            except (Refused, OSError, ValueError) as e:
+                if isinstance(e, Refused) and e.status in (401, 429):
+                    raise  # not about this chat: say so and wait
+                result = "could not check who is in it"
+                self.tries[call] = self.tries.get(call, 0) + 1
+                self.last, self.last_chat = {"time": iso(at), "title": "Meeting", "result": result}, chat["id"]
+                print(f"org meetings: one started, not joined: {result}", flush=True)
+                return True
+            if private:
+                self._skip(chat["id"], call)
+                return True
+        result = self.join(meeting["joinWebUrl"], chat.get("topic"))
         self.last = {"time": iso(at), "title": chat.get("topic") or "Meeting", "result": result}
+        self.last_chat = chat["id"]
         if result in ("joined", "already"):
             print(f"org meetings: one started, {result}", flush=True)
             self.saved["done"] = (self.saved["done"] + [call])[-REMEMBERED:]
@@ -227,10 +310,13 @@ class OrgMeetings:
         with self.lock:  # not held while reading, so that Turn off does not wait for everyone
             if not self.on():
                 return
+            if self.privacy.error:
+                raise Refused(0, self.privacy.error)
             saved, people = self.saved, self._people(now)
             self._token()
+        asked = [p for p in people if not self._private(p)]  # a private person's chats are not asked for
         with ThreadPoolExecutor(READERS) as readers:
-            lists = list(readers.map(self._chats, people))
+            lists = list(readers.map(self._chats, asked))
         ours, looked, without, unread, read = set(people), set(), [], [], False
         for chats in lists:
             if isinstance(chats, Refused):
@@ -251,7 +337,7 @@ class OrgMeetings:
                         if e.status not in (403, 404):
                             raise
                         unread.append(e)  # one chat that may not be read must not hide the others
-        if people and len(without) == len(people):
+        if asked and len(without) == len(asked):
             raise without[-1]
         if unread and not read:
             raise unread[-1]

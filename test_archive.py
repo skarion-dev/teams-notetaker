@@ -221,8 +221,7 @@ class Saving(unittest.TestCase):
 
     def test_one_call_end_to_end(self):
         self.connect(zone="Asia/Dhaka")
-        self.archive.note_title(17, 'Interview: "Jane" / Doe?. ')
-        self.meet()
+        self.meet(title='Interview: "Jane" / Doe?. ')
         self.rounds(1)
         self.assertEqual(self.stored("transcript.txt"), [])  # the text may still grow
         self.rounds(1)

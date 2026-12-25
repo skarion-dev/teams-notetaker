@@ -92,7 +92,7 @@ services:
     <<: *common
     image: teams-notetaker-vexa:v012-teams-fix
     build: {context: ., dockerfile: vexa.Dockerfile}  # adds teams-fix.js
-    mem_limit: 2500m
+    mem_limit: ${VEXA_MEMORY:-2500m}  # setup.sh raises it with MAX_MEETINGS
     cpus: 4
     shm_size: 1g
     security_opt: ["seccomp=./seccomp-userns.json"]  # Vexa's profile, needed for the bot browser's sandbox
@@ -127,6 +127,7 @@ services:
       STATE_FILE: /data/state.json
       DATA_DIR: /data  # each meeting's audio until bangla is done with it, and recordings waiting for SharePoint
       NAMES: ${NAMES:-}  # names and words to listen for, e.g. your company and your team
+      MAX_MEETINGS: ${MAX_MEETINGS:-1}  # meetings it can be in at once; setup.sh checks the server has room
       # Sending finished meetings to Cortex: off unless all three have a value (see cortex_on in notetaker.py).
       # With the cortex profile on, the address and token are those of the Cortex above unless .env says otherwise.
       CORTEX_URL: ${CORTEX_URL:-${COMPOSE_PROFILES:+http://cortex-api:8000}}
@@ -139,6 +140,7 @@ services:
       - ../notetaker.py:/app/notetaker.py:ro
       - ./org_meetings.py:/app/org_meetings.py:ro
       - ./archive.py:/app/archive.py:ro
+      - ./privacy.py:/app/privacy.py:ro
       - panel:/data
 
   # Rewrites a finished meeting's transcript when someone spoke Bangla. Idle, it uses next to nothing.

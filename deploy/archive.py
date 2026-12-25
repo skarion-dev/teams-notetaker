@@ -220,7 +220,7 @@ class Archive:
         self.folder, self.finished, self.lines, self.transcript = folder, finished, lines, transcript
         self.lock, self.wake = threading.Lock(), threading.Event()
         self.settings = read_json(self._path("settings.json"), None)
-        self.data = {"calls": {}, "titles": {}, "alerted": {}, "forgotten": {}}
+        self.data = {"calls": {}, "alerted": {}, "forgotten": {}}
         self.data.update(read_json(self._path("calls.json"), {}))
         self.candidates = read_json(self._path("candidates.json"), [])
         self._reset()
@@ -390,12 +390,6 @@ class Archive:
         self.wake.set()
         return None
 
-    def note_title(self, meeting_id, title):
-        with self.lock:
-            if self.settings and title and self.data["titles"].get(str(meeting_id)) != title:
-                self.data["titles"][str(meeting_id)] = title
-                self._save()
-
     def forget(self, meeting_id):
         """A meeting deleted from the page: nothing more of it is uploaded. SharePoint is left alone."""
         meeting_id = str(meeting_id)
@@ -405,7 +399,6 @@ class Archive:
             for r in self.data["calls"].values():
                 if str(r["id"]) == meeting_id:
                     r["gone"] = True
-            self.data["titles"].pop(meeting_id, None)
             if self.settings:
                 self.data["forgotten"][meeting_id] = time.time()
             self._discard(meeting_id)
@@ -486,7 +479,7 @@ class Archive:
             record = self.data["calls"].get(key)
             local = datetime.fromtimestamp(began, ZoneInfo(settings["zone"]))
             if not record or record.get("empty"):
-                title = self.data["titles"].pop(str(meeting_id), None) or meeting.get("title") or ""
+                title = meeting.get("title") or ""
                 # Kept from the first try on, so that a later one finds the same folder.
                 record = self.data["calls"][key] = {
                     "id": meeting_id, "began": began, "title": title,

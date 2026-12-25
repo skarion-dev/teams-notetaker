@@ -14,6 +14,8 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+from datetime import datetime, timezone
+from urllib.parse import quote
 
 import notetaker as n
 
@@ -49,6 +51,7 @@ def said(second, speaker, text):
 class Vexa(n.Base):
     bots, calls, calendars, planned = [], [], [], []
     deleted, going = set(), set()  # meetings whose text is gone, and ones not over yet
+    refused, down = set(), []  # planned meetings whose PATCH fails; non-empty: nothing is known of the bots
     meetings = [{"id": 1, "start_time": "2026-12-23T10:00:00Z"},
                 {"id": 2, "start_time": "2026-12-24T17:37:16Z"},
                 {"id": 3, "start_time": "2026-12-24T18:00:00Z"},  # got in, nobody spoke
@@ -58,13 +61,17 @@ class Vexa(n.Base):
 
     def do_GET(self):
         if self.path == "/bots/status":
+            if self.down:
+                return self.reply(500, {"detail": "no bots list"})
             return self.reply(200, {"running_bots": self.bots})
         if self.path == "/user/calendars":
             return self.reply(200, {"calendars": self.calendars})
         if self.path == "/user/calendar/sync":
             return self.reply(200, {"last_sync": "2026-12-25T01:00:00+00:00", "last_error": None})
         if self.path.startswith("/meetings?status=scheduled"):
-            return self.reply(200, {"meetings": self.planned})
+            offset = int(re.search(r"offset=(\d+)", self.path)[1])
+            return self.reply(200, {"meetings": self.planned[offset:offset + 100],
+                                    "has_more": len(self.planned) > offset + 100})
         if self.path.startswith("/meetings?"):
             return self.reply(200, {"meetings": self.meetings})
         if self.path.startswith("/transcripts/by-id/"):
@@ -82,8 +89,22 @@ class Vexa(n.Base):
             return self.reply(201, self.calendars[-1])
         if self.path != "/bots":
             return self.reply(200, {})
-        self.bots.append({"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"})
-        self.reply(201, {"id": 7, "native_meeting_id": "19:meeting_x@thread.v2"})
+        name = re.search(r"meeting_([a-z]+)", payload["meeting_url"])
+        bot = {"id": 7 + len(self.bots), "native_meeting_id": f"19:meeting_{name[1] if name else 'x'}@thread.v2"}
+        self.bots.append(bot)
+        self.reply(201, bot)
+
+    def do_PATCH(self):
+        payload = json.loads(self.body())
+        self.calls.append(("PATCH", self.path, payload))
+        if self.path.startswith("/user/calendars/"):
+            self.calendars[0].update(payload)
+            return self.reply(200, self.calendars[0])
+        number = int(self.path.rsplit("/", 1)[1])
+        if number in self.refused:
+            return self.reply(500, {"detail": "no"})
+        next(m for m in self.planned if m["id"] == number)["data"].update(payload)
+        self.reply(200, {})
 
     def do_DELETE(self):
         self.calls.append(("DELETE", self.path, None))
@@ -95,15 +116,15 @@ class Vexa(n.Base):
             self.deleted.add(int(self.path.rsplit("/", 1)[1]))
             self.planned[:] = [m for m in self.planned if m["id"] != int(self.path.rsplit("/", 1)[1])]
         else:
-            self.bots.clear()
+            self.bots[:] = [b for b in self.bots if quote(b["native_meeting_id"], safe="") != self.path.split("/")[-1]]
         self.reply(200, {"status": "stopping"})
 
 
 class Whisper(n.Base):
-    hits, meanwhile, got = 0, None, b""
+    hits, meanwhile, got, path = 0, None, b"", None
 
     def do_POST(self):
-        Whisper.got = self.body()
+        Whisper.got, Whisper.path = self.body(), self.path
         Whisper.hits += 1
         if Whisper.meanwhile:
             Whisper.meanwhile()
@@ -123,7 +144,8 @@ class Tests(unittest.TestCase):
         urls = [f"http://127.0.0.1:{s.server_port}" for s in self.servers]
         n.CFG.update(vexa=urls[0], whisper=urls[1], vexa_key="k", relay_token="t", user="u", password="p")
         self.panel, self.relay = urls[2], urls[3]
-        for kept in (Vexa.bots, Vexa.calls, Vexa.calendars, Vexa.planned, Vexa.deleted, Vexa.going):
+        for kept in (Vexa.bots, Vexa.calls, Vexa.calendars, Vexa.planned, Vexa.deleted, Vexa.going, Vexa.refused,
+                     Vexa.down):
             kept.clear()
         Whisper.hits, Whisper.meanwhile = 0, None
 
@@ -181,7 +203,8 @@ class Tests(unittest.TestCase):
         def send(pcm):
             n.call("POST", self.relay + "/v1/audio/transcriptions", wav_upload(pcm), {"Authorization": "Bearer t"})
 
-        self.state.reset("19:x", 7)
+        Vexa.bots.append({"id": 7, "native_meeting_id": "19:x"})
+        n.follow(self.state)
         first = noise(3)
         send(first)
         self.state.pause()
@@ -229,6 +252,12 @@ class Tests(unittest.TestCase):
         os.makedirs(os.path.join(self.data, "audio", "3"))  # all Bangla: the English model may hear nothing
         listed = {m["id"]: m for m in json.loads(self.ui("GET", "/api/meetings")[1])["meetings"]}
         self.assertTrue(listed[3]["pending"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_the_page_script_parses(self):  # a stray escape in PAGE stops every button, and nothing else notices
+        script = n.PAGE.split("<script>")[1].split("</script>")[0]
+        checked = subprocess.run(["node", "--check", "-"], input=script, text=True, capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_reads_clip_length(self):
         self.assertEqual(n.audio_seconds(flac_upload(12.5)), 12.5)
@@ -282,7 +311,8 @@ class Tests(unittest.TestCase):
 
     def test_resent_audio_from_the_pause_is_dropped(self):
         now = time.time()
-        self.state.pauses = [[now - 30, now - 10]]  # clip covers now-20 to now
+        self.state.pause()
+        self.state.visits[""].update(paused_since=None, pauses=[[now - 30, now - 10]])  # clip covers now-20 to now
         self.assertEqual(self.audio()[1]["text"], "late")
 
     def test_unknown_length_after_pause_returns_nothing(self):
@@ -292,7 +322,7 @@ class Tests(unittest.TestCase):
 
     def test_pause_survives_restart(self):
         self.state.pause()
-        self.assertTrue(n.State(self.path).paused_since)
+        self.assertTrue(n.State(self.path).paused([""]))
 
     def test_locks(self):
         self.assertEqual(self.audio(token="wrong")[0], 401)
@@ -343,7 +373,8 @@ class Tests(unittest.TestCase):
         Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})
         n.follow(self.state)
         self.speak(2)
-        self.assertEqual((self.state.meeting, self.state.meeting_id, len(self.kept(11))), ("19:a", 11, 1))
+        self.assertEqual((self.state.running, self.state.visits["11"]["native"], len(self.kept(11))),
+                         (["11"], "19:a", 1))
         Vexa.bots.clear()
         n.follow(self.state)
         self.speak(3)  # after it ended
@@ -353,15 +384,269 @@ class Tests(unittest.TestCase):
         Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})
         self.ui("POST", "/api/pause")  # before the watcher has noticed this meeting
         n.follow(self.state)
-        self.assertTrue(self.state.paused_since)
+        self.assertTrue(self.state.paused(["11"]))
         Vexa.bots.clear()
         n.follow(self.state)
         Vexa.bots.append({"id": 11, "native_meeting_id": "19:a"})  # a blip, not a new meeting
         n.follow(self.state)
-        self.assertTrue(self.state.paused_since)
+        self.assertTrue(self.state.paused(["11"]))
         Vexa.bots[:] = [{"id": 12, "native_meeting_id": "19:b"}]
         n.follow(self.state)
-        self.assertFalse(self.state.paused_since)
+        self.assertFalse(self.state.paused(["12"]))
+
+    def test_a_number_vexa_uses_again_is_a_new_meeting(self):
+        self.state.follow([{"id": 1, "native_meeting_id": "19:a"}])
+        self.state.pause(1)
+        self.state.follow([{"id": 1, "native_meeting_id": "19:b"}])
+        self.assertFalse(self.state.paused(["1"]))
+
+    def two_meetings(self):
+        Vexa.bots[:] = [{"id": 11, "native_meeting_id": "19:a", "data": {"title": "Alpha"}},
+                        {"id": 12, "native_meeting_id": "19:b"}]
+        n.follow(self.state)
+
+    def send(self, pcm, meeting=None):
+        path = (f"/m/{meeting}" if meeting else "") + "/v1/audio/transcriptions"
+        status, raw = n.call("POST", self.relay + path, wav_upload(pcm), {"Authorization": "Bearer t"})
+        return json.loads(raw)["text"]
+
+    def state_shown(self):
+        return json.loads(self.ui("GET", "/api/state")[1])
+
+    def test_pausing_one_meeting_leaves_the_other_transcribing_and_their_audio_apart(self):
+        self.two_meetings()
+        a, b, c = noise(2, 1), noise(2, 2), noise(2, 3)
+        self.assertEqual((self.send(a, 11), self.send(b, 12)), ("early late", "early late"))
+        self.assertEqual(Whisper.path, "/v1/audio/transcriptions")  # without the meeting's number
+        self.assertEqual(self.ui("POST", "/api/pause", {"id": 11})[0], 200)
+        hits = Whisper.hits
+        self.assertEqual((self.send(c, 11), Whisper.hits), ("", hits))
+        self.send(c, 12)
+        self.assertEqual(Whisper.hits, hits + 1)
+        self.assertEqual((self.kept(11), self.kept(12)), ([a], [b, c]))
+        shown = self.state_shown()
+        self.assertEqual([(m["id"], m["title"], m["paused"]) for m in shown["meetings"]],
+                         [(11, "Alpha", True), (12, None, False)])
+        self.assertEqual((shown["meeting"], shown["max"], shown["meetings"][1]["segments"]),
+                         ("19:a", n.CFG["max_meetings"], []))
+        self.assertLess(shown["meetings"][0]["audio_age"], 30)
+        self.assertEqual(self.ui("POST", "/api/resume", {"id": 11})[0], 200)
+        self.assertEqual([m["paused"] for m in self.state_shown()["meetings"]], [False, False])
+
+    def test_audio_that_names_no_meeting_fails_safe(self):
+        self.two_meetings()
+        self.send(noise(2, 1))  # could be either's, so it is kept for neither
+        self.assertEqual((Whisper.hits, self.kept(11), self.kept(12)), (1, [], []))
+        self.state.pause(12)
+        self.assertEqual((self.send(noise(2, 2)), Whisper.hits), ("", 1))  # could be the paused one's
+        self.state.resume(12)
+        Vexa.bots.pop()
+        n.follow(self.state)
+        self.send(noise(2, 3))  # only one is running, so it is that one's
+        self.assertEqual(len(self.kept(11)), 1)
+        self.state.pause(11)
+        self.assertEqual(self.send(noise(2, 4)), "")
+        Vexa.bots.clear()
+        n.follow(self.state)
+        self.assertEqual(self.send(noise(2, 5)), "early late")  # nothing running: nobody's, and not kept
+        self.assertEqual(len(self.kept(11)), 1)
+
+    def test_after_a_restart_every_pause_applies_until_vexa_says_what_is_running(self):
+        self.two_meetings()
+        self.state.pause(12)
+        state = n.State(self.path)
+        meeting, keys = state.hearing(None, time.time())
+        self.assertEqual((meeting, state.paused(keys)), (None, True))
+        self.assertTrue(state.paused(["12"]))
+        self.assertFalse(state.paused(["11"]))
+
+    def test_resent_audio_is_cleared_of_its_own_meetings_pauses_only(self):
+        self.two_meetings()
+        now = time.time()
+        self.state.visits["11"]["pauses"] = [[now - 30, now - 10]]
+        heard = [json.loads(n.call("POST", f"{self.relay}/m/{i}/v1/audio/transcriptions", flac_upload(20),
+                                   {"Authorization": "Bearer t"})[1])["text"] for i in (11, 12)]
+        self.assertEqual(heard, ["late", "early late"])
+
+    def test_reads_the_state_written_when_there_was_one_meeting(self):
+        for number, key in ((7, "7"), (None, "")):
+            with open(self.path, "w") as f:
+                json.dump({"paused_since": 123.0, "pauses": [[1, 2]], "meeting": "19:a", "meeting_id": number}, f)
+            state = n.State(self.path)
+            self.assertEqual((state.visits[key]["paused_since"], state.visits[key]["pauses"]), (123.0, [[1, 2]]))
+            state.follow([{"id": 7, "native_meeting_id": "19:a"}])
+            self.assertEqual(n.State(self.path).paused(["7"]), number == 7)
+
+    def test_forgets_a_meeting_two_days_after_it_last_ran(self):
+        self.two_meetings()
+        self.state.pause()
+        for visit in self.state.visits.values():
+            visit["seen"] -= n.FORGET + 60
+        self.state.follow(Vexa.bots[:1])
+        self.assertEqual(sorted(self.state.visits), ["", "11"])
+
+    def test_pause_and_resume_without_a_meeting_act_on_all(self):
+        self.two_meetings()
+        self.assertEqual(self.ui("POST", "/api/pause")[0], 200)
+        self.assertEqual([self.state.paused([k]) for k in ("11", "12", "")], [True, True, True])
+        self.ui("POST", "/api/resume")
+        self.assertEqual([self.state.paused([k]) for k in ("11", "12", "")], [False, False, False])
+
+    def test_controls_name_their_meeting(self):
+        self.two_meetings()
+        for action in ("pause", "resume", "leave"):
+            for number in (99, "11", True):
+                self.assertEqual(self.ui("POST", "/api/" + action, {"id": number})[0], 404, (action, number))
+        status, raw = self.ui("POST", "/api/leave")
+        self.assertEqual((status, json.loads(raw)["detail"]), (409, "Say which meeting to leave."))
+        self.assertEqual(Vexa.calls, [])
+        self.assertEqual(self.ui("POST", "/api/leave", {"id": 12})[0], 200)
+        self.assertEqual(Vexa.calls[-1][:2], ("DELETE", "/bots/teams/19%3Ab"))
+        self.assertEqual([b["id"] for b in Vexa.bots], [11])
+        Vexa.bots.clear()
+        self.assertEqual(self.ui("POST", "/api/leave")[0], 409)
+
+    def test_pause_works_while_vexa_cannot_say_what_is_running(self):
+        self.two_meetings()
+        Vexa.down.append(True)
+        self.assertEqual(self.ui("POST", "/api/pause", {"id": 11})[0], 200)
+        self.assertEqual(self.ui("POST", "/api/pause", {"id": 99})[0], 404)
+        self.assertEqual((self.state.paused(["11"]), self.state.paused(["12"])), (True, False))
+        self.assertEqual(self.ui("POST", "/api/leave", {"id": 11})[0], 502)
+        self.assertEqual(self.state_shown()["error"], "no bots list")
+
+    def test_lets_go_of_the_audio_of_ended_meetings(self):
+        recorder = n.Recorder(self.data)
+        for meeting in ("1", "2"):
+            recorder.add(meeting, noise(2), 1000)
+        recorder.forget_ended(["2"], now=1010)  # too recent to be sure
+        self.assertEqual(sorted(recorder.tracks), ["1", "2"])
+        recorder.forget_ended(["2"], now=1100)
+        self.assertEqual(sorted(recorder.tracks), ["2"])
+
+    def test_how_many_meetings_at_once(self):
+        self.assertEqual([n.at_least_one(x) for x in ("3", "1", "0", "-2", "", "two", "1.5")], [3, 1, 1, 1, 1, 1, 1])
+
+    def test_pasting_a_link_respects_the_limit_but_not_the_private_lists(self):
+        self.servers[2].privacy = self.privacy()
+        def join(name):
+            status, raw = self.ui("POST", "/api/join", {"meeting_url": LINK.replace("meeting_x", "meeting_" + name)})
+            return status, json.loads(raw).get("detail")
+
+        with unittest.mock.patch.dict(n.CFG, max_meetings=2):
+            self.assertEqual(join("confidential")[0], 201)
+            self.state.pause(7)
+            self.assertEqual(join("confidential"), (409, "The notetaker is already in that meeting."))
+            self.assertEqual(join("y")[0], 201)
+            self.assertEqual(join("z"), (409, "The notetaker can be in 2 meetings at once, and is. Leave one first."))
+        self.assertEqual((self.state.paused(["7"]), self.state.paused(["8"])), (True, False))
+
+    def privacy(self):
+        return n.Privacy(os.path.join(os.path.dirname(self.path), "private.json"))
+
+    def planned(self, number, title, native="19:p", ago=-86400, **data):
+        at = datetime.fromtimestamp(time.time() - ago, timezone.utc).isoformat()
+        return {"id": number, "status": "scheduled", "native_meeting_id": native,
+                "data": {"scheduled_at": at, "title": title, **data}}
+
+    def armed(self):
+        return {int(c[1].rsplit("/", 1)[1]): c[2]["auto_join"] for c in Vexa.calls
+                if c[0] == "PATCH" and c[1].startswith("/meetings/")}
+
+    def test_the_calendar_is_armed_meeting_by_meeting_and_private_ones_are_left_out(self):
+        Vexa.calendars.append({"id": "c1", "auto_join": True})
+        boss = [{"email": "Boss@example.com"}]
+        privacy = self.privacy()
+        self.assertIsNone(privacy.save(["hr"], ["boss@example.com"]))
+        Vexa.planned[:] = [self.planned(1, "Weekly", auto_join=False), self.planned(2, "HR: x", auto_join=True),
+                           self.planned(3, "Plans", attendees=boss), self.planned(4, "Fine"),
+                           self.planned(5, "HR", native=None), self.planned(6, "Done", auto_join=True),
+                           self.planned(7, "HR: y", auto_join=False)]
+        n.arm_calendar(self.state, privacy)
+        self.assertEqual(Vexa.calls[0], ("PATCH", "/user/calendars/c1", {"auto_join": False}))
+        self.assertEqual(self.armed(), {1: True, 2: False, 3: False})  # only where it differs
+        Vexa.calls.clear()
+        n.arm_calendar(self.state, privacy)
+        self.assertEqual(Vexa.calls, [])
+
+    def test_one_meeting_that_cannot_be_changed_does_not_stop_the_others_and_every_page_is_read(self):
+        Vexa.calendars.append({"id": "c1", "auto_join": False})
+        Vexa.planned[:] = [self.planned(i, f"m{i}", auto_join=False) for i in range(1, 151)]
+        Vexa.refused.add(1)
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            n.arm_calendar(self.state, self.privacy())
+        self.assertEqual(len(self.armed()), 150)
+        self.assertIn("500", log.getvalue())
+
+    def test_lists_that_cannot_be_read_leave_nothing_armed(self):
+        Vexa.calendars.append({"id": "c1", "auto_join": False})
+        Vexa.planned[:] = [self.planned(1, "Weekly", auto_join=True), self.planned(2, None)]
+        with open(os.path.join(os.path.dirname(self.path), "private.json"), "w") as f:
+            f.write("{")
+        n.arm_calendar(self.state, self.privacy())
+        self.assertEqual(self.armed(), {1: False, 2: False})
+
+    def test_the_calendar_does_not_send_a_second_bot_where_the_notetaker_went_by_itself(self):
+        Vexa.calendars.append({"id": "c1", "auto_join": False})
+        link = LINK.replace("meeting_x", "meeting_long")
+        self.assertEqual(n.join_started(self.state, link, "Weekly"), "joined")
+        Vexa.planned[:] = [self.planned(1, "weekly", native="123456", ago=60, auto_join=True),
+                           self.planned(2, "weekly", native="123456", ago=-7 * 86400),  # next week's
+                           self.planned(3, "Other", native="999", ago=60),
+                           self.planned(4, "weekly", native="19:other", ago=60)]  # a long link: Vexa sees it is one
+        n.arm_calendar(self.state, self.privacy())
+        self.assertEqual(self.armed(), {1: False})
+        Vexa.bots.clear()  # someone removed the notetaker: the calendar must not bring it back
+        n.follow(self.state)
+        Vexa.calls.clear()
+        n.arm_calendar(self.state, self.privacy())
+        self.assertEqual(self.armed(), {})
+
+    def test_a_meeting_the_calendars_bot_is_in_is_not_joined_again(self):
+        def bot(**data):
+            at = datetime.fromtimestamp(time.time() - 300, timezone.utc).isoformat()
+            return {"id": 3, "native_meeting_id": "123456",
+                    "data": {"calendar_uid": "u", "title": "Weekly Sync", "scheduled_at": at, **data}}
+
+        self.assertEqual(n.why_not([bot()], LINK, "weekly sync"), "already")
+        for other in (bot(calendar_uid=None), bot(title="Else"), bot(scheduled_at="2020-01-01T00:00:00Z")):
+            with unittest.mock.patch.dict(n.CFG, max_meetings=2):
+                self.assertIsNone(n.why_not([other], LINK, "weekly sync"), other)
+        with unittest.mock.patch.dict(n.CFG, max_meetings=2):
+            self.assertIsNone(n.why_not([bot()], LINK))  # pasted by hand: no title to compare
+
+    def test_the_lists_are_shown_saved_and_applied_at_once(self):
+        self.assertEqual(self.ui("GET", "/api/private")[0], 404)
+        self.servers[2].privacy = self.privacy()
+        shown = json.loads(self.ui("GET", "/api/private")[1])
+        self.assertIn("hr", shown["words"])
+        new = {"words": ["secret plans"], "people": ["Finance"]}
+        self.assertEqual(self.ui("GET", "/api/private", password="wrong")[0], 401)
+        self.assertEqual(self.ui("POST", "/api/private", new, csrf=False)[0], 403)
+        self.assertEqual(self.ui("POST", "/api/private", {"words": "x", "people": []})[0], 400)
+        self.assertEqual(self.ui("POST", "/api/private", {"words": []})[0], 400)
+        Vexa.calendars.append({"id": "c1", "ics_url_masked": "x", "auto_join": False})
+        Vexa.planned[:] = [self.planned(1, "The secret plans", auto_join=True), self.planned(2, "Weekly")]
+        self.assertEqual(self.ui("POST", "/api/private", new)[0], 200)
+        self.assertEqual(self.armed(), {1: False})
+        self.assertEqual(json.loads(self.ui("GET", "/api/private")[1]), {**new, "error": None})
+        shown = json.loads(self.ui("GET", "/api/calendar")[1])
+        self.assertEqual((shown["private"], [m["title"] for m in shown["next"]]), (1, ["Weekly"]))
+        self.assertNotIn("secret", json.dumps(shown))
+
+    def test_connecting_a_calendar_arms_it_at_once(self):
+        self.servers[2].privacy = self.privacy()
+        Vexa.planned.clear()
+        original = n.calendar_on
+
+        def connect_and_sync(url):
+            problem = original(url)
+            Vexa.planned[:] = [self.planned(1, "Weekly", auto_join=False), self.planned(2, "Payroll", auto_join=False)]
+            return problem
+
+        with unittest.mock.patch.object(n, "calendar_on", connect_and_sync):
+            self.assertEqual(self.ui("POST", "/api/calendar", {"url": "https://outlook.example/c.ics"})[0], 200)
+        self.assertEqual(self.armed(), {1: True})
 
     def calendar(self):
         return json.loads(self.ui("GET", "/api/calendar")[1])
@@ -374,7 +659,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.ui("POST", "/api/calendar", {"url": "webcal://outlook.example/c.ics"})[0], 200)
         sent = next(c[2] for c in Vexa.calls if c[1] == "/user/calendars")
         self.assertEqual((sent["ics_url"], sent["auto_join"], sent["bot_name"]),
-                         ("https://outlook.example/c.ics", True, "Skarion Notetaker"))
+                         ("https://outlook.example/c.ics", False, "Skarion Notetaker"))
 
         def planned(number, hour, native="19:p", **data):
             return {"id": number, "status": "scheduled", "native_meeting_id": native,
@@ -395,12 +680,12 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": "https://evil.example/x"})[0], 400)
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": LINK})[0], 201)
         self.assertFalse(Vexa.calls[0][2]["recording_enabled"])
-        self.assertEqual(n.State(self.path).meeting_id, 7)
+        self.assertIn("7", n.State(self.path).visits)
         self.assertEqual(self.ui("POST", "/api/join", {"meeting_url": LINK})[0], 409)
         self.ui("POST", "/api/pause")
-        self.assertTrue(json.loads(self.ui("GET", "/api/state")[1])["paused"])
+        self.assertTrue(self.state_shown()["meetings"][0]["paused"])
         self.ui("POST", "/api/resume")
-        self.assertFalse(json.loads(self.ui("GET", "/api/state")[1])["paused"])
+        self.assertFalse(self.state_shown()["meetings"][0]["paused"])
         self.assertEqual(self.ui("POST", "/api/leave")[0], 200)
         self.assertEqual(Vexa.calls[-1][:2], ("DELETE", "/bots/teams/19%3Ameeting_x%40thread.v2"))
 
@@ -506,28 +791,29 @@ class Storing(unittest.TestCase):
         n.CFG["data_dir"] = data
         os.makedirs(os.path.join(data, "audio", "3"))
         began = n.moment("2026-12-24T17:37:16Z")
-        self.assertEqual(n.finished_meetings(), [
+        self.state.joined({"id": 3, "native_meeting_id": "z"}, "Noted when joined")
+        self.assertEqual(n.finished_meetings(self.state), [
             {"id": 2, "began": began, "ended": n.moment("2026-12-24T18:00:00Z"), "title": "Interview",
              "waiting": False},
-            {"id": 3, "began": began, "ended": None, "title": None, "waiting": True}])
+            {"id": 3, "began": began, "ended": None, "title": "Noted when joined", "waiting": True}])
 
     def test_finished_meetings_raises_while_vexa_is_away(self):
         n.CFG["vexa"] = "http://127.0.0.1:1"
         with self.assertRaises(RuntimeError):
-            n.finished_meetings()
+            n.finished_meetings(self.state)
 
     def test_storage_starts_only_with_a_data_folder_and_never_stops_the_panel(self):
         panel = self.servers[2]
         with unittest.mock.patch.dict(n.CFG, data_dir=""):
-            n.start_archive(panel)
+            n.start_archive(panel, self.state)
         self.assertIsNone(getattr(panel, "archive", None))
         log = io.StringIO()
         with unittest.mock.patch.dict(n.CFG, data_dir=tempfile.mkdtemp()), contextlib.redirect_stdout(log):
             with unittest.mock.patch.object(n, "Archive", side_effect=KeyError("private")):
-                n.start_archive(panel)
+                n.start_archive(panel, self.state)
             self.assertIsNone(getattr(panel, "archive", None))
             with unittest.mock.patch("threading.Thread") as thread:
-                n.start_archive(panel)
+                n.start_archive(panel, self.state)
         thread.assert_called_once_with(target=panel.archive.run, daemon=True)
         self.assertNotIn("private", log.getvalue())
 
@@ -678,6 +964,13 @@ class Sending(unittest.TestCase):
         self.looks()
         self.assertEqual(self.sent(), ["2", "5"])
 
+    def test_leaves_every_running_meeting_alone(self):
+        Vexa.meetings = [ended(2, native_meeting_id="19:a"), ended(5, native_meeting_id="19:b")]
+        Vexa.texts[5] = Vexa.texts[2]
+        Vexa.bots[:] = [{"id": 20, "native_meeting_id": "19:a"}, {"id": 21, "native_meeting_id": "19:b"}]
+        self.looks(4)
+        self.assertEqual(Cortex.got, [])
+
     def test_never_sends_a_meeting_that_began_before_sending_was_switched_on(self):
         os.remove(self.path)
         self.outbox = n.Outbox(self.path, True)  # switched on now, after the meeting
@@ -771,7 +1064,7 @@ class Sending(unittest.TestCase):
         self.state.pause()
         during = heard()
         self.state.resume()
-        self.state.pauses = [[time.time() - 30, time.time() - 10]]  # Vexa resends the paused audio afterwards
+        self.state.visits[""]["pauses"] = [[time.time() - 30, time.time() - 10]]  # Vexa resends the paused audio
         Vexa.texts[2] = during + heard()
         self.looks()
         self.assertIn("late", Cortex.got[0][2]["text"])

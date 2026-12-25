@@ -25,7 +25,7 @@ jobs:
       - name: Panel, relay and deploy tests
         run: python -m unittest -v
       - name: Bot patch tests
-        run: node --test deploy/test_teams_patch.cjs
+        run: node --test deploy/test_teams_patch.cjs deploy/test_which_meeting.cjs
       - name: Scripts and compose file parse
         run: |
           for f in deploy/*.js deploy/*.cjs; do node --check "$f"; done

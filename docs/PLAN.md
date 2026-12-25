@@ -2,8 +2,8 @@
 
 One repository, two parts:
 
-- **Notetaker** (`notetaker.py`, `deploy/`): a bot that joins a Teams meeting, on request or by itself, and saves its
-  transcript. Live.
+- **Notetaker** (`notetaker.py`, `deploy/`): a bot that joins Teams meetings (a pasted link, a calendar, or meetings
+  people start) and saves their transcripts. Live. It can also save calls to SharePoint (built, not proven live).
 - **Cortex** (`cortex/`): stores communications, links them to candidates, and supports review, commitments and search.
   A single-administrator pilot. Not live.
 
@@ -17,6 +17,25 @@ A finished notetaker meeting can become a Cortex communication. Everything else 
 2. Raw transcripts are never altered. Corrections, translations and analysis are kept beside them.
 3. AI output is a proposal. A person confirms candidate links and commitments.
 4. This repository is public. No server details, credentials, or real people's data go in it.
+
+## Notetaker: joining and privacy (built)
+
+Joining from a calendar and from meetings people start, the private meeting lists, several meetings at once (default 1),
+the Bangla and English rewrite after a meeting, and Delete for transcripts.
+
+Verified:
+
+- The automated tests, with stand-ins.
+- The real Vexa v012 image, set up by `setup.sh` with a stand-in speech model and calendar, ran two bots side by side, with separate audio addresses and
+  separate pause, and refused a third. Coming meetings with a private word in the title stayed switched off.
+
+Not verified:
+
+- Two real Teams calls at once.
+- A real tenant with the private lists.
+- The memory two calls need.
+
+Next: the upgrade checks and the measurements in [OPERATIONS.md](OPERATIONS.md#several-meetings-at-once).
 
 ## Phase 1: one working system (built, not yet proven live)
 
@@ -68,11 +87,13 @@ Next: turn it on and run the [test call](OPERATIONS.md#check-with-a-test-call).
 
 | Capability | Now | Needed before production |
 |---|---|---|
-| Joining Teams meetings | As a guest: on request, from a calendar, or when staff start one | Recording and consent approval |
+| Joining Teams meetings | Notetaker bot joins as a guest: pasted link, calendar, or meetings people start | Recording and consent approval |
+| Private meetings | Lists of title words, people and departments stop it joining by itself | A trial on a real tenant; per-person access to transcripts |
 | Audio and transcript in SharePoint | Built, off by default; only calls the bot is in | Live test, retention policy |
-| Recording calls the bot is not in | Not built | See [TEAMS.md](../cortex/docs/TEAMS.md) |
+| Recording calls the bot is not in | Not built. The notetaker joins only meetings it can see | See [TEAMS.md](../cortex/docs/TEAMS.md) |
 | Cortex web page and API | Built, one shared administrator token | Per-person sign-in, access rules, browser acceptance testing |
 | Audio transcription in Cortex | faster-whisper code path, not on the server | Real audio, model and capacity evaluation |
+| Bangla in notetaker transcripts | Rewritten after the meeting; live text is English only | Measured accuracy on real meetings |
 | Bangla and Banglish meaning | Prompts and evidence checks for a local model | Bilingual evaluation on held-out recordings |
 | Speaker labels | Kept from transcripts; optional diarization | Real tests; never biometric identities |
 | Candidate links | Suggested, then confirmed or rejected by a person | CRM import, tuned match thresholds |
@@ -82,7 +103,7 @@ Next: turn it on and run the [test call](OPERATIONS.md#check-with-a-test-call).
 | Teams transcripts and recordings by Graph | Polling code and preflight, tested with a stand-in | Tenant consent and live test |
 | Call coverage | Call metadata and manual dispositions | Live validation, reliable matching of calls to records |
 | Outlook business mail | Optional polling code | Mailbox scope and live test |
-| Gmail, Teams chat, calendar | Not built | Scoped connectors and explicit approval |
+| Gmail, Teams chat, calendar in Cortex | Not built (the notetaker reads chats and calendar only to join) | Scoped connectors and explicit approval |
 | Desktop dictation | Local microphone window | Windows testing, signed installer |
 | Deletion and backup | Manual delete; manual backup and restore | Retention policy, scheduled and encrypted backups |
 
@@ -90,7 +111,7 @@ Next: turn it on and run the [test call](OPERATIONS.md#check-with-a-test-call).
 
 | Work | Needs | Gate |
 |---|---|---|
-| Multilingual speech model on the notetaker | A trial on the server; the present model understands English only | Acceptable accuracy and delay in test meetings |
+| Multilingual model for the live text | A trial on the server; the live model understands English only | Acceptable accuracy and delay in test meetings |
 | Bangla and Banglish quality report | Authorised recordings and a bilingual reviewer, see [BANGLISH_QA.md](../cortex/docs/BANGLISH_QA.md) | A report with measured results and raw evidence |
 | Local language model for translation and commitments | A machine with the memory for it | Reviewed bilingual examples, no invented quotes |
 

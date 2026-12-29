@@ -84,7 +84,7 @@ services:
   whisper:
     <<: *common
     image: fedirz/faster-whisper-server:latest-cpu@sha256:760e5e43d427dc6cfbbc4731934b908b7de9c7e6d5309c6a1f0c8c923a5b6030
-    mem_limit: 1500m
+    mem_limit: 3g  # at 1.5 GB it was killed for memory while transcribing a meeting
     cpus: 4
     environment:
       WHISPER__MODEL: ${WHISPER_MODEL}
@@ -123,7 +123,7 @@ services:
   notetaker:
     <<: *common
     image: python:3.13-alpine
-    mem_limit: 128m
+    mem_limit: 512m  # one meeting already came close to 128 MB
     command: [python, -u, /app/notetaker.py]
     environment:
       VEXA_URL: http://vexa:8056
